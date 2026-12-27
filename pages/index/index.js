@@ -1,6 +1,7 @@
 const { CATALOG, getModel, getItemDimensions, formatSize } = require('../../utils/models');
 const { reconstructRoom, reconstructObject } = require('../../utils/reconstruction');
 const { checkPlacement, pointInOBB } = require('../../utils/geometry');
+const { getDemoFloorplan, checkFloorplanPlacement } = require('../../utils/floorplan');
 const { createRenderer } = require('../../utils/renderer');
 const { loadModel, createFallbackMesh } = require('../../utils/glb-loader');
 const planStore = require('../../utils/plan-store');
@@ -11,6 +12,56 @@ const PRESETS = [
   { name: '客厅', width: 4.5, depth: 5.4, height: 2.9 },
   { name: '书房', width: 2.8, depth: 3.2, height: 2.8 },
 ];
+
+const CATEGORY_ROOM_PREF = {
+  '客厅': ['起居室', '活动室'],
+  '餐厅': ['餐厅'],
+  '卧室': ['卧室(下)', '卧室(上)'],
+  '书房': ['活动室', '卧室(上)'],
+};
+
+function isMiniProgramRuntime() {
+  return typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function';
+}
+
+function pickFloorplanRoom(fp, model, dims) {
+  const rooms = (fp && fp.rooms) || [];
+  if (!rooms.length) return null;
+  const width = dims && dims.width ? dims.width : 0;
+  const depth = dims && dims.depth ? dims.depth : 0;
+  const fits = function (room) {
+    return width <= room.width + 0.001 && depth <= room.depth + 0.001;
+  };
+  const preference = (model && CATEGORY_ROOM_PREF[model.category]) || [];
+  let chosen = null;
+  for (let i = 0; i < preference.length && !chosen; i++) {
+    for (let j = 0; j < rooms.length; j++) {
+      if (rooms[j].name === preference[i] && fits(rooms[j])) {
+        chosen = rooms[j];
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    for (let i = 0; i < rooms.length; i++) {
+      if (!fits(rooms[i])) continue;
+      if (!chosen || rooms[i].width * rooms[i].depth > chosen.width * chosen.depth) {
+        chosen = rooms[i];
+      }
+    }
+  }
+  if (!chosen) {
+    for (let i = 0; i < rooms.length; i++) {
+      if (!chosen || rooms[i].width * rooms[i].depth > chosen.width * chosen.depth) {
+        chosen = rooms[i];
+      }
+    }
+  }
+  return {
+    x: chosen.x + chosen.width / 2,
+    y: chosen.y + chosen.depth / 2,
+  };
+}
 
 Page({
   data: {
@@ -23,6 +74,7 @@ Page({
     activeCategory: '全部',
     viewMode: 'iso',
     panelTab: 'furniture',
+    floorplanName: '',
     selectedId: null,
     selectedItem: null,
     hasIssues: false,
@@ -36,6 +88,7 @@ Page({
   onLoad: function (options) {
     this.room = { width: 4.2, depth: 3.6, height: 2.8 };
     this.items = [];
+    this.floorplan = null;
     this.meshes = {};
     this.selectedId = null;
     this.placement = null;
@@ -50,7 +103,69 @@ Page({
     this.refreshSaved();
     if (options && options.planId) {
       const res = planStore.getPlan(options.planId);
-      if (res.data) this.applyPlanData(res.data);
+      if (res.data) {
+        this.applyPlanData(res.data);
+        return;
+      }
+    }
+    // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无 createSelectorQuery 时保留单房间初值
+    if (isMiniProgramRuntime()) {
+      this.loadDemoFloorplan();
+    }
+  },
+
+  loadDemoFloorplan: function () {
+    const demo = getDemoFloorplan();
+    this.floorplan = demo;
+    this.room = {
+      width: demo.bounds.width,
+      depth: demo.bounds.depth,
+      height: demo.bounds.height,
+    };
+    this.items = JSON.parse(JSON.stringify(demo.demoItems || []));
+    this.selectedId = null;
+    this.lastStatusSig = '';
+    this.setData({
+      floorplanName: demo.name,
+      room: this.room,
+      roomInput: {
+        width: formatSize(this.room.width),
+        depth: formatSize(this.room.depth),
+        height: formatSize(this.room.height),
+      },
+      selectedId: null,
+      selectedItem: null,
+    });
+    if (this.renderer) {
+      this.renderer.fitToRoom(this.room, false);
+    }
+    this.redraw();
+  },
+
+  onLoadDemoFloorplan: function () {
+    this.loadDemoFloorplan();
+    if (typeof wx !== 'undefined' && wx.showToast) {
+      wx.showToast({ title: '已载入平面图 Demo', icon: 'none' });
+    }
+  },
+
+  onUseSingleRoom: function () {
+    if (!this.floorplan) {
+      if (typeof wx !== 'undefined' && wx.showToast) {
+        wx.showToast({ title: '当前已是单房间模式', icon: 'none' });
+      }
+      return;
+    }
+    this.floorplan = null;
+    this.selectedId = null;
+    this.lastStatusSig = '';
+    this.setData({ floorplanName: '', selectedId: null, selectedItem: null });
+    if (this.renderer) {
+      this.renderer.fitToRoom(this.room, false);
+    }
+    this.redraw();
+    if (typeof wx !== 'undefined' && wx.showToast) {
+      wx.showToast({ title: '已切回单房间模式', icon: 'none' });
     }
   },
 
@@ -110,6 +225,7 @@ Page({
   },
 
   applyPlanData: function (plan) {
+    this.floorplan = null;
     this.room = {
       width: Number(plan.room.width),
       depth: Number(plan.room.depth),
@@ -118,6 +234,7 @@ Page({
     this.items = (plan.items || []).map(function (it) { return Object.assign({}, it); });
     this.selectedId = null;
     this.setData({
+      floorplanName: '',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -157,12 +274,16 @@ Page({
 
   redraw: function () {
     if (!this.renderer) return;
-    const placement = checkPlacement(this.items, this.room, getItemDimensions);
+    const placement = this.floorplan
+      ? checkFloorplanPlacement(this.items, this.floorplan, getItemDimensions)
+      : checkPlacement(this.items, this.room, getItemDimensions);
     this.placement = placement;
     const issues = placement.issues || [];
     let headline;
     if (this.items.length === 0) {
-      headline = '房间已就绪，从下方家具库添加家具';
+      headline = this.floorplan
+        ? '户型已就绪，从下方家具库添加家具'
+        : '房间已就绪，从下方家具库添加家具';
     } else if (placement.valid) {
       headline = '尺寸匹配 · ' + this.items.length + ' 件家具均可放下';
     } else {
@@ -181,6 +302,7 @@ Page({
     }
     this.renderer.render({
       room: this.room,
+      floorplan: this.floorplan,
       items: this.items,
       meshes: this.meshes,
       selectedId: this.selectedId,
@@ -337,14 +459,23 @@ Page({
       const data = res.data;
       const count = self.items.length;
       const offset = (count % 4) * 0.18 - 0.27;
+      let x = self.room.width / 2 + offset;
+      let y = self.room.depth / 2 + offset;
+      if (self.floorplan) {
+        const center = pickFloorplanRoom(self.floorplan, getModel(modelId), data.dimensions);
+        if (center) {
+          x = center.x;
+          y = center.y;
+        }
+      }
       const item = {
         id: 'f' + Date.now() + '_' + Math.floor(Math.random() * 1000),
         modelId: data.modelId,
         name: data.name,
         dimensions: data.dimensions,
         meshSource: data.meshSource,
-        x: self.room.width / 2 + offset,
-        y: self.room.depth / 2 + offset,
+        x: x,
+        y: y,
         rotation: 0,
       };
       self.items.push(item);
@@ -434,7 +565,9 @@ Page({
         return;
       }
       self.room = res.data;
+      self.floorplan = null;
       self.setData({
+        floorplanName: '',
         room: self.room,
         roomInput: {
           width: formatSize(self.room.width),
@@ -453,7 +586,9 @@ Page({
     const idx = Number(e.currentTarget.dataset.index);
     const p = PRESETS[idx];
     if (!p) return;
+    this.floorplan = null;
     this.setData({
+      floorplanName: '',
       roomInput: {
         width: formatSize(p.width),
         depth: formatSize(p.depth),

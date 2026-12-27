@@ -6,6 +6,7 @@
 const { getOBBCorners, getAxes } = require('./geometry');
 const { getModel, getItemDimensions, formatSize } = require('./models');
 const { createFallbackMesh } = require('./glb-loader');
+const { buildWallSegments } = require('./floorplan');
 
 const LIGHT = (function () {
   const x = -0.45, y = -0.55, z = 0.85;
@@ -30,6 +31,18 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.lineTo(x, y + rr);
   ctx.quadraticCurveTo(x, y, x + rr, y);
   ctx.closePath();
+}
+
+function colorWithAlpha(hex, alpha) {
+  if (typeof hex !== 'string' || hex.charAt(0) !== '#') return hex;
+  let s = hex.slice(1);
+  if (s.length === 3) {
+    s = s.charAt(0) + s.charAt(0) + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2);
+  }
+  if (s.length !== 6) return hex;
+  const num = parseInt(s, 16);
+  if (!Number.isFinite(num)) return hex;
+  return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + alpha + ')';
 }
 
 function createRenderer(canvas, ctx, width, height) {
@@ -259,6 +272,167 @@ function createRenderer(canvas, ctx, width, height) {
     }
   }
 
+  function drawFloorplanBaseAndGrid(scene, fp) {
+    const ctx = r.ctx;
+    const bounds = fp.bounds || scene.room;
+    const W = bounds.width;
+    const D = bounds.depth;
+
+    // 整体底板
+    const base = [
+      project(0, 0, 0),
+      project(W, 0, 0),
+      project(W, D, 0),
+      project(0, D, 0),
+    ];
+    fillPoly(
+      base,
+      r.mode === 'top' ? '#f4efe6' : '#e9e0d1',
+      '#cfc0a9',
+      1.4
+    );
+
+    // 各分区浅色地面
+    const rooms = fp.rooms || [];
+    for (let i = 0; i < rooms.length; i++) {
+      const room = rooms[i];
+      const z = 0.008;
+      const quad = [
+        project(room.x, room.y, z),
+        project(room.x + room.width, room.y, z),
+        project(room.x + room.width, room.y + room.depth, z),
+        project(room.x, room.y + room.depth, z),
+      ];
+      fillPoly(
+        quad,
+        colorWithAlpha(room.color || '#f8f2e8', 0.92),
+        'rgba(160,140,112,0.35)',
+        0.8
+      );
+    }
+
+    // 保留网格线：0.5m 细线，1m 主线
+    const zGrid = 0.012;
+    const step = r.scale > 55 ? 0.5 : 1.0;
+    for (let x = step; x < W - 0.001; x += step) {
+      const major = Math.abs(x - Math.round(x)) < 0.01;
+      const p1 = project(x, 0, zGrid);
+      const p2 = project(x, D, zGrid);
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.strokeStyle = major ? 'rgba(160,138,110,0.34)' : 'rgba(160,138,110,0.14)';
+      ctx.lineWidth = major ? 1 : 0.6;
+      ctx.stroke();
+    }
+    for (let y = step; y < D - 0.001; y += step) {
+      const major = Math.abs(y - Math.round(y)) < 0.01;
+      const p1 = project(0, y, zGrid);
+      const p2 = project(W, y, zGrid);
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.strokeStyle = major ? 'rgba(160,138,110,0.34)' : 'rgba(160,138,110,0.14)';
+      ctx.lineWidth = major ? 1 : 0.6;
+      ctx.stroke();
+    }
+  }
+
+  function drawFloorplanRoomLabels(fp) {
+    const ctx = r.ctx;
+    const rooms = fp.rooms || [];
+    const isTop = r.mode === 'top';
+    for (let i = 0; i < rooms.length; i++) {
+      const room = rooms[i];
+      const center = project(
+        room.x + room.width / 2,
+        room.y + room.depth / 2,
+        0.02
+      );
+      if (isTop) {
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#334155';
+        ctx.fillText(room.name, center.x, center.y - 6);
+        ctx.font = '9px sans-serif';
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(
+          formatSize(room.width) + '×' + formatSize(room.depth) + 'm',
+          center.x,
+          center.y + 7
+        );
+      } else {
+        ctx.font = 'bold 9px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = 'rgba(51,65,85,0.78)';
+        ctx.fillText(room.name, center.x, center.y);
+      }
+    }
+  }
+
+  function drawFloorplanWalls(scene, fp) {
+    const ctx = r.ctx;
+    const bounds = fp.bounds || scene.room;
+    const H = bounds.height || 2.9;
+    const segments = buildWallSegments(fp);
+
+    if (r.mode === 'top') {
+      // 2D 平面：加粗墙段，先内墙后外墙
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < segments.length; i++) {
+          const seg = segments[i];
+          if (pass === 0 && seg.exterior) continue;
+          if (pass === 1 && !seg.exterior) continue;
+          const p1 = project(seg.x1, seg.y1, 0.02);
+          const p2 = project(seg.x2, seg.y2, 0.02);
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.strokeStyle = seg.exterior ? '#475569' : '#64748b';
+          ctx.lineWidth = seg.exterior ? 4 : 2.2;
+          ctx.stroke();
+        }
+      }
+      return;
+    }
+
+    // 3D 轴测：按深度从远到近绘制立体墙面
+    const ordered = [];
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const midX = (seg.x1 + seg.x2) / 2;
+      const midY = (seg.y1 + seg.y2) / 2;
+      const h = seg.exterior ? H : H * 0.45;
+      ordered.push({ seg: seg, height: h, depth: groundDepth(midX, midY) });
+    }
+    ordered.sort(function (a, b) { return a.depth - b.depth; });
+
+    for (let i = 0; i < ordered.length; i++) {
+      const entry = ordered[i];
+      const seg = entry.seg;
+      const h = entry.height;
+      const quad = [
+        project(seg.x1, seg.y1, 0),
+        project(seg.x2, seg.y2, 0),
+        project(seg.x2, seg.y2, h),
+        project(seg.x1, seg.y1, h),
+      ];
+      if (seg.exterior) {
+        fillPoly(quad, '#f5efe4', 'rgba(120,105,88,0.55)', 1);
+      } else {
+        fillPoly(quad, 'rgba(226,216,200,0.72)', 'rgba(140,124,104,0.45)', 0.8);
+      }
+    }
+  }
+
+  function drawFloorplanScene(scene, fp) {
+    drawFloorplanBaseAndGrid(scene, fp);
+    drawFloorplanRoomLabels(fp);
+    drawFloorplanWalls(scene, fp);
+  }
+
   function drawFurniture(scene) {
     const ctx = r.ctx;
     const tris = [];
@@ -374,6 +548,29 @@ function createRenderer(canvas, ctx, width, height) {
   function render(scene) {
     if (!r.ctx) return;
     const ctx = r.ctx;
+    if (scene && scene.floorplan) {
+      const fp = scene.floorplan;
+      const fpScene = scene.room
+        ? scene
+        : Object.assign({}, scene, { room: fp.bounds });
+      const room = fpScene.room;
+      if (r.room.width !== room.width || r.room.depth !== room.depth || r.room.height !== room.height) {
+        fitToRoom(room, true);
+      } else {
+        updateOrigin();
+      }
+      ctx.clearRect(0, 0, r.width, r.height);
+      const fpGrad = ctx.createLinearGradient(0, 0, 0, r.height);
+      fpGrad.addColorStop(0, '#eef3f8');
+      fpGrad.addColorStop(1, '#e3eaf3');
+      ctx.fillStyle = fpGrad;
+      ctx.fillRect(0, 0, r.width, r.height);
+      drawFloorplanScene(fpScene, fp);
+      drawFurniture(fpScene);
+      drawOverlays(fpScene);
+      drawRoomDimensions(fpScene);
+      return;
+    }
     if (r.room.width !== scene.room.width || r.room.depth !== scene.room.depth || r.room.height !== scene.room.height) {
       fitToRoom(scene.room, true);
     } else {

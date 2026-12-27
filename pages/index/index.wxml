@@ -1,7 +1,7 @@
 <view class="page">
   <view class="topbar">
     <view class="room-chip">
-      <text class="room-chip-label">房间</text>
+      <text class="room-chip-label">{{floorplanName ? floorplanName : '房间'}}</text>
       <text class="room-chip-value">{{room.width}} × {{room.depth}} × {{room.height}} m</text>
     </view>
     <view class="view-switch">
@@ -85,6 +85,7 @@
 
     <scroll-view wx:elif="{{panelTab === 'room'}}" scroll-y class="panel-body">
       <view class="section-title">输入房间真实尺寸（米）</view>
+      <view wx:if="{{floorplanName}}" class="section-title" style="color: #2563eb;">当前户型：{{floorplanName}}</view>
       <view class="room-form">
         <view class="field">
           <text class="field-label">宽（X）</text>
@@ -101,6 +102,12 @@
       </view>
       <view class="apply-row">
         <button class="primary-btn" bindtap="onApplyRoom">生成带尺度的 3D 房间</button>
+      </view>
+      <view class="apply-row">
+        <button class="primary-btn" bindtap="onLoadDemoFloorplan">载入平面图 Demo</button>
+      </view>
+      <view class="apply-row">
+        <button class="primary-btn" bindtap="onUseSingleRoom">切回单房间</button>
       </view>
       <view class="section-title">常见户型快速填入</view>
       <view class="preset-row">
