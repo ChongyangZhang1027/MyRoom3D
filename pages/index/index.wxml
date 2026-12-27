@@ -3,6 +3,7 @@
     <view class="room-chip">
       <text class="room-chip-label">{{floorplanName ? floorplanName : '房间'}}</text>
       <text class="room-chip-value">{{room.width}} × {{room.depth}} × {{room.height}} m</text>
+      <view wx:if="{{floorplanName}}" class="api-note">v2-floorplan-demo · 9.8×13.4m 户型 Demo</view>
     </view>
     <view class="view-switch">
       <view class="switch-item {{viewMode === 'iso' ? 'active' : ''}}" data-mode="iso" bindtap="onSwitchView">3D 轴测</view>

@@ -21,7 +21,7 @@ const CATEGORY_ROOM_PREF = {
 };
 
 function isMiniProgramRuntime() {
-  return typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function';
+  return typeof wx !== 'undefined' && wx && (typeof wx.getSystemInfoSync === 'function' || typeof wx.getWindowInfo === 'function');
 }
 
 function pickFloorplanRoom(fp, model, dims) {
@@ -75,6 +75,7 @@ Page({
     viewMode: 'iso',
     panelTab: 'furniture',
     floorplanName: '',
+    appBuildTag: '',
     selectedId: null,
     selectedItem: null,
     hasIssues: false,
@@ -108,8 +109,8 @@ Page({
         return;
       }
     }
-    // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无 createSelectorQuery 时保留单房间初值
-    if (isMiniProgramRuntime()) {
+    // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
+    if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
     }
   },
@@ -127,6 +128,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: demo.name,
+      appBuildTag: 'v2-floorplan-demo',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
