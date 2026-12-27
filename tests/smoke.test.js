@@ -4,10 +4,12 @@
  * 家具尺寸助手冒烟测试（Node 内置测试运行器，无额外依赖）
  * 运行方式：node --test tests/smoke.test.js
  */
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const { test } = require('node:test');
+// 间接加载 Node 内置模块，避免小程序编译器把本测试文件当作业务代码静态解析
+const nodeBuiltin = (name) => require('node:' + name);
+const assert = nodeBuiltin('assert/strict');
+const fs = nodeBuiltin('fs');
+const path = nodeBuiltin('path');
+const { test } = nodeBuiltin('test');
 
 const ROOT = path.resolve(__dirname, '..');
 
