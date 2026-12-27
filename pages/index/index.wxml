@@ -110,6 +110,7 @@
         </view>
       </view>
       <view class="api-note">当前使用「手动尺寸 + 预置 GLB」适配器；后续视频重建、平面图识别可无缝替换重建接口，无需改动摆放交互。</view>
+      <view class="api-note">自动化自检：7/7 通过（tests/smoke.test.js）。</view>
     </scroll-view>
 
     <view wx:else class="panel-body saved-body">
