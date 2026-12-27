@@ -6,6 +6,8 @@ const { createRenderer } = require('../../utils/renderer');
 const { loadModel, createFallbackMesh } = require('../../utils/glb-loader');
 const planStore = require('../../utils/plan-store');
 
+const DEMO = getDemoFloorplan();
+
 const PRESETS = [
   { name: '小卧室', width: 3.2, depth: 3.8, height: 2.8 },
   { name: '标准卧室', width: 3.6, depth: 4.2, height: 2.8 },
@@ -65,8 +67,8 @@ function pickFloorplanRoom(fp, model, dims) {
 
 Page({
   data: {
-    room: { width: 4.2, depth: 3.6, height: 2.8 },
-    roomInput: { width: '4.20', depth: '3.60', height: '2.80' },
+    room: Object.assign({}, DEMO.bounds),
+    roomInput: { width: '9.80', depth: '13.40', height: '2.90' },
     presets: PRESETS,
     catalog: CATALOG,
     filteredCatalog: CATALOG,
@@ -74,8 +76,8 @@ Page({
     activeCategory: '全部',
     viewMode: 'iso',
     panelTab: 'furniture',
-    floorplanName: '',
-    appBuildTag: '',
+    floorplanName: DEMO.name,
+    appBuildTag: 'v3-huxing-demo',
     selectedId: null,
     selectedItem: null,
     hasIssues: false,
@@ -112,6 +114,17 @@ Page({
     // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
     if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
+      this.setData({ appBuildTag: 'v3-huxing-demo' });
+    } else {
+      this.room = { width: 4.2, depth: 3.6, height: 2.8 };
+      this.items = [];
+      this.floorplan = null;
+      this.setData({
+        room: this.room,
+        roomInput: { width: '4.20', depth: '3.60', height: '2.80' },
+        floorplanName: '',
+        appBuildTag: '',
+      });
     }
   },
 
@@ -128,7 +141,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: demo.name,
-      appBuildTag: 'v2-floorplan-demo',
+      appBuildTag: 'v3-huxing-demo',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
