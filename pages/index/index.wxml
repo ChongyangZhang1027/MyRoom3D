@@ -1,0 +1,144 @@
+<view class="page">
+  <view class="topbar">
+    <view class="room-chip">
+      <text class="room-chip-label">房间</text>
+      <text class="room-chip-value">{{room.width}} × {{room.depth}} × {{room.height}} m</text>
+    </view>
+    <view class="view-switch">
+      <view class="switch-item {{viewMode === 'iso' ? 'active' : ''}}" data-mode="iso" bindtap="onSwitchView">3D 轴测</view>
+      <view class="switch-item {{viewMode === 'top' ? 'active' : ''}}" data-mode="top" bindtap="onSwitchView">2D 平面</view>
+    </view>
+  </view>
+
+  <view class="canvas-wrap">
+    <canvas type="2d" id="scene" class="scene" bindtouchstart="onTouchStart" bindtouchmove="onTouchMove" bindtouchend="onTouchEnd" bindtouchcancel="onTouchEnd"></canvas>
+
+    <view class="status-banner {{hasIssues ? 'bad' : 'good'}}" bindtap="onToggleIssues">
+      <text class="status-icon">{{hasIssues ? '!' : '✓'}}</text>
+      <text class="status-text">{{statusHeadline}}</text>
+      <text wx:if="{{hasIssues}}" class="status-arrow">{{issueExpanded ? '收起' : '详情'}}</text>
+    </view>
+
+    <view wx:if="{{issueExpanded && hasIssues}}" class="issue-list">
+      <view wx:for="{{issueList}}" wx:key="index" class="issue-row">
+        <text class="issue-dot">·</text>
+        <text>{{item.message}}</text>
+      </view>
+    </view>
+
+    <view class="canvas-tools">
+      <view class="tool-btn" bindtap="onRotateViewLeft">↶</view>
+      <view class="tool-btn" bindtap="onRotateViewRight">↷</view>
+      <view class="tool-btn" bindtap="onZoomIn">+</view>
+      <view class="tool-btn" bindtap="onZoomOut">−</view>
+      <view class="tool-btn" bindtap="onResetView">◎</view>
+    </view>
+
+    <view class="canvas-hint">{{viewMode === 'iso' ? '拖动家具调整位置 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 拖动家具调整位置 · 数值精确校验'}}</view>
+  </view>
+
+  <view class="selected-bar">
+    <block wx:if="{{selectedItem}}">
+      <view class="selected-info">
+        <text class="selected-name">{{selectedItem.name}}</text>
+        <text class="selected-size">{{selectedItem.width}} × {{selectedItem.depth}} m · 距墙 {{selectedItem.clearance}} m</text>
+      </view>
+      <view class="selected-actions">
+        <view class="mini-btn" data-delta="-90" bindtap="onRotateSelected">−90°</view>
+        <view class="mini-btn" data-delta="90" bindtap="onRotateSelected">+90°</view>
+        <view class="mini-btn" bindtap="onDuplicateSelected">复制</view>
+        <view class="mini-btn danger" bindtap="onDeleteSelected">删除</view>
+      </view>
+      <view class="angle-row">
+        <text class="angle-label">角度</text>
+        <slider class="angle-slider" min="0" max="345" step="15" value="{{selectedItem.rotation}}" show-value="{{false}}" bindchanging="onAngleChanging" bindchange="onAngleChanging" activeColor="#2563eb" />
+        <text class="angle-value">{{selectedItem.rotation}}°</text>
+      </view>
+    </block>
+    <block wx:else>
+      <view class="empty-selected">点选房间中的家具可旋转、复制或删除 · 也可从下方家具库添加</view>
+    </block>
+  </view>
+
+  <view class="bottom-panel">
+    <view class="panel-tabs">
+      <view class="panel-tab {{panelTab === 'furniture' ? 'active' : ''}}" data-tab="furniture" bindtap="onSwitchTab">家具库</view>
+      <view class="panel-tab {{panelTab === 'room' ? 'active' : ''}}" data-tab="room" bindtap="onSwitchTab">房间尺寸</view>
+      <view class="panel-tab {{panelTab === 'saved' ? 'active' : ''}}" data-tab="saved" bindtap="onSwitchTab">已存方案 ({{savedCount}})</view>
+    </view>
+
+    <scroll-view wx:if="{{panelTab === 'furniture'}}" scroll-y class="panel-body">
+      <scroll-view scroll-x class="category-row">
+        <view wx:for="{{categories}}" wx:key="*this" class="category-chip {{activeCategory === item ? 'active' : ''}}" data-category="{{item}}" bindtap="onSelectCategory">{{item}}</view>
+      </scroll-view>
+      <view class="catalog-grid">
+        <view wx:for="{{filteredCatalog}}" wx:key="id" class="catalog-card" data-model="{{item.id}}" bindtap="onAddFurniture">
+          <view class="catalog-icon" style="background: {{item.color}}">{{item.icon}}</view>
+          <view class="catalog-meta">
+            <text class="catalog-name">{{item.name}}</text>
+            <text class="catalog-dim">{{item.width}} × {{item.depth}} × {{item.height}} m</text>
+          </view>
+          <view class="catalog-add">+</view>
+        </view>
+      </view>
+    </scroll-view>
+
+    <scroll-view wx:elif="{{panelTab === 'room'}}" scroll-y class="panel-body">
+      <view class="section-title">输入房间真实尺寸（米）</view>
+      <view class="room-form">
+        <view class="field">
+          <text class="field-label">宽（X）</text>
+          <input class="field-input" type="digit" value="{{roomInput.width}}" data-field="width" bindinput="onRoomInput" placeholder="4.20" />
+        </view>
+        <view class="field">
+          <text class="field-label">深（Y）</text>
+          <input class="field-input" type="digit" value="{{roomInput.depth}}" data-field="depth" bindinput="onRoomInput" placeholder="3.60" />
+        </view>
+        <view class="field">
+          <text class="field-label">层高（Z）</text>
+          <input class="field-input" type="digit" value="{{roomInput.height}}" data-field="height" bindinput="onRoomInput" placeholder="2.80" />
+        </view>
+      </view>
+      <view class="apply-row">
+        <button class="primary-btn" bindtap="onApplyRoom">生成带尺度的 3D 房间</button>
+      </view>
+      <view class="section-title">常见户型快速填入</view>
+      <view class="preset-row">
+        <view wx:for="{{presets}}" wx:key="name" class="preset-chip" data-index="{{index}}" bindtap="onUsePreset">
+          <text class="preset-name">{{item.name}}</text>
+          <text class="preset-dim">{{item.width}} × {{item.depth}} m</text>
+        </view>
+      </view>
+      <view class="api-note">当前使用「手动尺寸 + 预置 GLB」适配器；后续视频重建、平面图识别可无缝替换重建接口，无需改动摆放交互。</view>
+    </scroll-view>
+
+    <view wx:else class="panel-body saved-body">
+      <view wx:if="{{savedCount === 0}}" class="saved-empty">还没有保存的摆放方案，摆放完成后点击下方「保存方案」。</view>
+      <view wx:else class="saved-list">
+        <view wx:for="{{savedPlans}}" wx:key="id" class="saved-card" data-id="{{item.id}}" bindtap="onLoadPlan">
+          <view class="saved-main">
+            <text class="saved-name">{{item.name}}</text>
+            <text class="saved-sub">{{item.summary}}</text>
+          </view>
+          <text class="saved-open">载入</text>
+        </view>
+      </view>
+      <view class="saved-footer" bindtap="onGoPlans">管理全部方案 ›</view>
+    </view>
+  </view>
+
+  <view class="action-bar">
+    <view class="action-btn" bindtap="onClearItems">
+      <text class="action-icon">⌫</text>
+      <text>清空</text>
+    </view>
+    <view class="action-btn primary" bindtap="onSavePlan">
+      <text class="action-icon">✓</text>
+      <text>保存方案</text>
+    </view>
+    <view class="action-btn" bindtap="onSharePlan">
+      <text class="action-icon">↗</text>
+      <text>分享</text>
+    </view>
+  </view>
+</view>

@@ -1,0 +1,6 @@
+node_modules/
+.workbuddy/
+.wbapp_*.genie
+.DS_Store
+*.log
+project.private.config.json

@@ -1,0 +1,31 @@
+<view class="page">
+  <view class="intro">
+    <text class="intro-title">本地摆放方案</text>
+    <text class="intro-sub">方案保存在当前手机本地，无需登录；后续可平滑接入云端同步。</text>
+  </view>
+
+  <view wx:if="{{plans.length === 0}}" class="empty-card">
+    <text class="empty-icon">○</text>
+    <text class="empty-title">还没有保存的方案</text>
+    <text class="empty-desc">回到首页摆放家具后，点击底部「保存方案」即可留存。</text>
+    <button class="back-btn" bindtap="onGoHome">返回摆放</button>
+  </view>
+
+  <view wx:else class="plan-list">
+    <view wx:for="{{plans}}" wx:key="id" class="plan-card">
+      <view class="plan-main" data-id="{{item.id}}" bindtap="onLoadPlan">
+        <text class="plan-name">{{item.name}}</text>
+        <text class="plan-summary">{{item.summary}}</text>
+        <text class="plan-time">{{item.timeText}}</text>
+      </view>
+      <view class="plan-actions">
+        <view class="plan-btn" data-id="{{item.id}}" bindtap="onLoadPlan">载入</view>
+        <view class="plan-btn danger" data-id="{{item.id}}" bindtap="onDeletePlan">删除</view>
+      </view>
+    </view>
+  </view>
+
+  <view wx:if="{{plans.length > 0}}" class="footer">
+    <button class="back-btn" bindtap="onGoHome">返回摆放</button>
+  </view>
+</view>

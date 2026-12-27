@@ -1,0 +1,502 @@
+const { CATALOG, getModel, getItemDimensions, formatSize } = require('../../utils/models');
+const { reconstructRoom, reconstructObject } = require('../../utils/reconstruction');
+const { checkPlacement, pointInOBB } = require('../../utils/geometry');
+const { createRenderer } = require('../../utils/renderer');
+const { loadModel, createFallbackMesh } = require('../../utils/glb-loader');
+const planStore = require('../../utils/plan-store');
+
+const PRESETS = [
+  { name: '小卧室', width: 3.2, depth: 3.8, height: 2.8 },
+  { name: '标准卧室', width: 3.6, depth: 4.2, height: 2.8 },
+  { name: '客厅', width: 4.5, depth: 5.4, height: 2.9 },
+  { name: '书房', width: 2.8, depth: 3.2, height: 2.8 },
+];
+
+Page({
+  data: {
+    room: { width: 4.2, depth: 3.6, height: 2.8 },
+    roomInput: { width: '4.20', depth: '3.60', height: '2.80' },
+    presets: PRESETS,
+    catalog: CATALOG,
+    filteredCatalog: CATALOG,
+    categories: ['全部', '客厅', '餐厅', '卧室', '书房'],
+    activeCategory: '全部',
+    viewMode: 'iso',
+    panelTab: 'furniture',
+    selectedId: null,
+    selectedItem: null,
+    hasIssues: false,
+    statusHeadline: '房间已就绪，从下方家具库添加家具',
+    issueList: [],
+    issueExpanded: false,
+    savedCount: 0,
+    savedPlans: [],
+  },
+
+  onLoad: function (options) {
+    this.room = { width: 4.2, depth: 3.6, height: 2.8 };
+    this.items = [];
+    this.meshes = {};
+    this.selectedId = null;
+    this.placement = null;
+    this.renderer = null;
+    this.dragItem = null;
+    this.dragOffset = { x: 0, y: 0 };
+    this.panStart = null;
+    this.lastPinch = null;
+    this.canvasLeft = 0;
+    this.canvasTop = 0;
+    this.lastStatusSig = '';
+    this.refreshSaved();
+    if (options && options.planId) {
+      const res = planStore.getPlan(options.planId);
+      if (res.data) this.applyPlanData(res.data);
+    }
+  },
+
+  onReady: function () {
+    const self = this;
+    const query = wx.createSelectorQuery().in(this);
+    query.select('#scene').fields({ node: true, size: true, rect: true }).exec(function (res) {
+      const info = res && res[0];
+      if (!info || !info.node) return;
+      self.canvas = info.node;
+      self.ctx = info.node.getContext('2d');
+      self.canvasLeft = info.rect ? info.rect.left : 0;
+      self.canvasTop = info.rect ? info.rect.top : 0;
+      let dpr = 2;
+      try {
+        const win = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync();
+        dpr = win.pixelRatio || 2;
+      } catch (e) {
+        dpr = 2;
+      }
+      self.renderer = createRenderer(self.canvas, self.ctx, info.width, info.height);
+      self.renderer.setViewport(info.width, info.height, dpr);
+      self.renderer.fitToRoom(self.room, false);
+      self.loadMeshes();
+      self.redraw();
+    });
+  },
+
+  onShareAppMessage: function () {
+    const room = this.room;
+    const count = this.items.length;
+    return {
+      title: '家具尺寸助手：' + formatSize(room.width) + '×' + formatSize(room.depth) + 'm 房间摆放了 ' + count + ' 件家具，帮我看看放不放得下',
+      path: '/pages/index/index',
+    };
+  },
+
+  loadMeshes: function () {
+    const self = this;
+    const tasks = CATALOG.map(function (model) {
+      return loadModel(model.mesh).then(function (mesh) {
+        self.meshes[model.id] = mesh || createFallbackMesh(model, model.color);
+      });
+    });
+    Promise.all(tasks).then(function () {
+      self.redraw();
+    });
+  },
+
+  refreshSaved: function () {
+    const res = planStore.listPlans();
+    const plans = res.data || [];
+    this.setData({
+      savedPlans: plans.slice(0, 5),
+      savedCount: plans.length,
+    });
+  },
+
+  applyPlanData: function (plan) {
+    this.room = {
+      width: Number(plan.room.width),
+      depth: Number(plan.room.depth),
+      height: Number(plan.room.height),
+    };
+    this.items = (plan.items || []).map(function (it) { return Object.assign({}, it); });
+    this.selectedId = null;
+    this.setData({
+      room: this.room,
+      roomInput: {
+        width: formatSize(this.room.width),
+        depth: formatSize(this.room.depth),
+        height: formatSize(this.room.height),
+      },
+      selectedId: null,
+    });
+    if (this.renderer) {
+      this.renderer.fitToRoom(this.room, false);
+      this.redraw();
+    }
+  },
+
+  buildSelectedInfo: function () {
+    if (!this.selectedId) return null;
+    for (let i = 0; i < this.items.length; i++) {
+      const it = this.items[i];
+      if (it.id !== this.selectedId) continue;
+      const model = getModel(it.modelId);
+      const dims = getItemDimensions(it);
+      if (!model || !dims) return null;
+      const clearance = this.placement && this.placement.clearances
+        ? this.placement.clearances[it.id]
+        : 0;
+      return {
+        id: it.id,
+        name: it.name,
+        width: formatSize(dims.width),
+        depth: formatSize(dims.depth),
+        rotation: it.rotation || 0,
+        clearance: formatSize(Math.max(0, clearance)),
+      };
+    }
+    return null;
+  },
+
+  redraw: function () {
+    if (!this.renderer) return;
+    const placement = checkPlacement(this.items, this.room, getItemDimensions);
+    this.placement = placement;
+    const issues = placement.issues || [];
+    let headline;
+    if (this.items.length === 0) {
+      headline = '房间已就绪，从下方家具库添加家具';
+    } else if (placement.valid) {
+      headline = '尺寸匹配 · ' + this.items.length + ' 件家具均可放下';
+    } else {
+      headline = '发现 ' + issues.length + ' 处尺寸冲突 · ' + issues[0].message;
+    }
+    const selected = this.buildSelectedInfo();
+    const sig = JSON.stringify([headline, selected, issues.length]);
+    if (sig !== this.lastStatusSig) {
+      this.lastStatusSig = sig;
+      this.setData({
+        hasIssues: !placement.valid,
+        statusHeadline: headline,
+        issueList: issues.slice(0, 5),
+        selectedItem: selected,
+      });
+    }
+    this.renderer.render({
+      room: this.room,
+      items: this.items,
+      meshes: this.meshes,
+      selectedId: this.selectedId,
+      itemStatus: placement.itemStatus,
+    });
+  },
+
+  getTouchPos: function (e, index) {
+    const list = e.touches && e.touches.length ? e.touches : e.changedTouches;
+    const t = list && list[index];
+    if (!t) return null;
+    if (typeof t.x === 'number' && typeof t.y === 'number') {
+      return { x: t.x, y: t.y };
+    }
+    return { x: t.clientX - this.canvasLeft, y: t.clientY - this.canvasTop };
+  },
+
+  onTouchStart: function (e) {
+    if (!this.renderer) return;
+    if (e.touches && e.touches.length >= 2) {
+      const p1 = this.getTouchPos(e, 0);
+      const p2 = this.getTouchPos(e, 1);
+      if (p1 && p2) {
+        this.lastPinch = {
+          dist: Math.sqrt(Math.pow(p2.x - p1.x, 2) + Math.pow(p2.y - p1.y, 2)),
+          angle: Math.atan2(p2.y - p1.y, p2.x - p1.x),
+        };
+      }
+      this.dragItem = null;
+      this.panStart = null;
+      return;
+    }
+    const pos = this.getTouchPos(e, 0);
+    if (!pos) return;
+    const world = this.renderer.screenToWorld(pos.x, pos.y);
+    let hit = null;
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const it = this.items[i];
+      const dims = getItemDimensions(it);
+      if (dims && pointInOBB(world.x, world.y, it, dims)) {
+        hit = it;
+        break;
+      }
+    }
+    this.selectedId = hit ? hit.id : null;
+    this.setData({ selectedId: this.selectedId, issueExpanded: false });
+    if (hit) {
+      this.dragItem = hit;
+      this.dragOffset = { x: hit.x - world.x, y: hit.y - world.y };
+    } else {
+      this.panStart = { sx: pos.x, sy: pos.y, panX: this.renderer.state.panX, panY: this.renderer.state.panY };
+    }
+    this.redraw();
+  },
+
+  onTouchMove: function (e) {
+    if (!this.renderer) return;
+    if (e.touches && e.touches.length >= 2) {
+      const p1 = this.getTouchPos(e, 0);
+      const p2 = this.getTouchPos(e, 1);
+      if (p1 && p2) {
+        const dist = Math.sqrt(Math.pow(p2.x - p1.x, 2) + Math.pow(p2.y - p1.y, 2));
+        const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+        if (this.lastPinch && this.lastPinch.dist > 5) {
+          this.renderer.zoomBy(dist / this.lastPinch.dist);
+          let delta = (angle - this.lastPinch.angle) * 180 / Math.PI;
+          if (delta > 180) delta -= 360;
+          if (delta < -180) delta += 360;
+          this.renderer.rotateView(delta);
+        }
+        this.lastPinch = { dist: dist, angle: angle };
+        this.redraw();
+      }
+      return;
+    }
+    const pos = this.getTouchPos(e, 0);
+    if (!pos) return;
+    if (this.dragItem) {
+      const world = this.renderer.screenToWorld(pos.x, pos.y);
+      this.dragItem.x = Math.max(-1.5, Math.min(this.room.width + 1.5, world.x + this.dragOffset.x));
+      this.dragItem.y = Math.max(-1.5, Math.min(this.room.depth + 1.5, world.y + this.dragOffset.y));
+      this.redraw();
+    } else if (this.panStart) {
+      this.renderer.state.panX = this.panStart.panX + (pos.x - this.panStart.sx);
+      this.renderer.state.panY = this.panStart.panY + (pos.y - this.panStart.sy);
+      this.redraw();
+    }
+  },
+
+  onTouchEnd: function (e) {
+    if (!e.touches || e.touches.length === 0) {
+      this.dragItem = null;
+      this.panStart = null;
+      this.lastPinch = null;
+    } else if (e.touches.length < 2) {
+      this.lastPinch = null;
+    }
+  },
+
+  onSwitchView: function (e) {
+    const mode = e.currentTarget.dataset.mode;
+    if (!this.renderer) return;
+    this.renderer.setMode(mode);
+    this.setData({ viewMode: mode });
+    this.redraw();
+  },
+
+  onRotateViewLeft: function () {
+    if (this.renderer) { this.renderer.rotateView(-15); this.redraw(); }
+  },
+
+  onRotateViewRight: function () {
+    if (this.renderer) { this.renderer.rotateView(15); this.redraw(); }
+  },
+
+  onZoomIn: function () {
+    if (this.renderer) { this.renderer.zoomBy(1.2); this.redraw(); }
+  },
+
+  onZoomOut: function () {
+    if (this.renderer) { this.renderer.zoomBy(1 / 1.2); this.redraw(); }
+  },
+
+  onResetView: function () {
+    if (this.renderer) { this.renderer.fitToRoom(this.room, false); this.redraw(); }
+  },
+
+  onToggleIssues: function () {
+    this.setData({ issueExpanded: !this.data.issueExpanded });
+  },
+
+  onSwitchTab: function (e) {
+    const tab = e.currentTarget.dataset.tab;
+    this.setData({ panelTab: tab });
+    if (tab === 'saved') this.refreshSaved();
+  },
+
+  onSelectCategory: function (e) {
+    const cat = e.currentTarget.dataset.category;
+    const list = cat === '全部'
+      ? CATALOG
+      : CATALOG.filter(function (m) { return m.category === cat; });
+    this.setData({ activeCategory: cat, filteredCatalog: list });
+  },
+
+  onAddFurniture: function (e) {
+    const self = this;
+    const modelId = e.currentTarget.dataset.model;
+    reconstructObject({ modelId: modelId }).then(function (res) {
+      if (res.error || !res.data) {
+        wx.showToast({ title: res.error || '添加失败', icon: 'none' });
+        return;
+      }
+      const data = res.data;
+      const count = self.items.length;
+      const offset = (count % 4) * 0.18 - 0.27;
+      const item = {
+        id: 'f' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+        modelId: data.modelId,
+        name: data.name,
+        dimensions: data.dimensions,
+        meshSource: data.meshSource,
+        x: self.room.width / 2 + offset,
+        y: self.room.depth / 2 + offset,
+        rotation: 0,
+      };
+      self.items.push(item);
+      self.selectedId = item.id;
+      self.lastStatusSig = '';
+      self.redraw();
+      wx.showToast({
+        title: '已添加 ' + data.name + ' ' + formatSize(data.dimensions.width) + '×' + formatSize(data.dimensions.depth) + ' m',
+        icon: 'none',
+      });
+    });
+  },
+
+  findSelected: function () {
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].id === this.selectedId) return this.items[i];
+    }
+    return null;
+  },
+
+  onRotateSelected: function (e) {
+    const item = this.findSelected();
+    if (!item) return;
+    const delta = Number(e.currentTarget.dataset.delta) || 0;
+    item.rotation = (item.rotation + delta + 360) % 360;
+    this.redraw();
+  },
+
+  onAngleChanging: function (e) {
+    const item = this.findSelected();
+    if (!item) return;
+    item.rotation = Number(e.detail.value) || 0;
+    this.redraw();
+  },
+
+  onDuplicateSelected: function () {
+    const item = this.findSelected();
+    if (!item) return;
+    const copy = Object.assign({}, item, {
+      id: 'f' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      x: item.x + 0.45,
+      y: item.y + 0.35,
+    });
+    this.items.push(copy);
+    this.selectedId = copy.id;
+    this.redraw();
+  },
+
+  onDeleteSelected: function () {
+    const selectedId = this.selectedId;
+    if (!selectedId) return;
+    this.items = this.items.filter(function (it) { return it.id !== selectedId; });
+    this.selectedId = null;
+    this.lastStatusSig = '';
+    this.redraw();
+  },
+
+  onClearItems: function () {
+    const self = this;
+    if (!this.items.length) return;
+    wx.showModal({
+      title: '清空房间',
+      content: '确定移除当前所有 ' + this.items.length + ' 件家具吗？',
+      success: function (res) {
+        if (res.confirm) {
+          self.items = [];
+          self.selectedId = null;
+          self.lastStatusSig = '';
+          self.redraw();
+        }
+      },
+    });
+  },
+
+  onRoomInput: function (e) {
+    const field = e.currentTarget.dataset.field;
+    const patch = {};
+    patch[field] = e.detail.value;
+    this.setData({ roomInput: Object.assign({}, this.data.roomInput, patch) });
+  },
+
+  onApplyRoom: function () {
+    const self = this;
+    reconstructRoom(this.data.roomInput).then(function (res) {
+      if (res.error) {
+        wx.showToast({ title: res.error, icon: 'none' });
+        return;
+      }
+      self.room = res.data;
+      self.setData({
+        room: self.room,
+        roomInput: {
+          width: formatSize(self.room.width),
+          depth: formatSize(self.room.depth),
+          height: formatSize(self.room.height),
+        },
+      });
+      if (self.renderer) self.renderer.fitToRoom(self.room, false);
+      self.lastStatusSig = '';
+      self.redraw();
+      wx.showToast({ title: '已生成 ' + formatSize(self.room.width) + '×' + formatSize(self.room.depth) + ' m 房间', icon: 'none' });
+    });
+  },
+
+  onUsePreset: function (e) {
+    const idx = Number(e.currentTarget.dataset.index);
+    const p = PRESETS[idx];
+    if (!p) return;
+    this.setData({
+      roomInput: {
+        width: formatSize(p.width),
+        depth: formatSize(p.depth),
+        height: formatSize(p.height),
+      },
+    });
+    this.onApplyRoom();
+  },
+
+  onSavePlan: function () {
+    const now = new Date();
+    const pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+    const name = '方案 ' + (pad(now.getMonth() + 1)) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes());
+    const summary = formatSize(this.room.width) + '×' + formatSize(this.room.depth) + ' m · ' + this.items.length + ' 件家具 · ' + (this.placement && this.placement.valid ? '无冲突' : '有冲突');
+    const res = planStore.savePlan({
+      name: name,
+      room: this.room,
+      items: this.items,
+      summary: summary,
+    });
+    if (res.error) {
+      wx.showToast({ title: '保存失败，请重试', icon: 'none' });
+      return;
+    }
+    this.refreshSaved();
+    wx.showToast({ title: '已保存到本地', icon: 'success' });
+  },
+
+  onLoadPlan: function (e) {
+    const res = planStore.getPlan(e.currentTarget.dataset.id);
+    if (!res.data) {
+      wx.showToast({ title: '方案不存在', icon: 'none' });
+      return;
+    }
+    this.applyPlanData(res.data);
+    wx.showToast({ title: '已载入 ' + res.data.name, icon: 'none' });
+  },
+
+  onGoPlans: function () {
+    wx.navigateTo({ url: '/pages/plans/plans' });
+  },
+
+  onSharePlan: function () {
+    wx.showToast({ title: '点击右上角「···」转发分享', icon: 'none', duration: 2200 });
+  },
+});
