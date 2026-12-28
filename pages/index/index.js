@@ -1,7 +1,7 @@
 const { CATALOG, getModel, getItemDimensions, formatSize } = require('../../utils/models');
 const { reconstructRoom, reconstructObject } = require('../../utils/reconstruction');
 const { checkPlacement, pointInOBB } = require('../../utils/geometry');
-const { getDemoFloorplan, checkFloorplanPlacement } = require('../../utils/floorplan');
+const { getDemoFloorplan, checkFloorplanPlacement, getRoomAt } = require('../../utils/floorplan');
 const { createRenderer } = require('../../utils/renderer');
 const { loadModel, createFallbackMesh } = require('../../utils/glb-loader');
 const planStore = require('../../utils/plan-store');
@@ -77,8 +77,9 @@ Page({
     activeCategory: '全部',
     viewMode: 'iso',
     panelTab: 'furniture',
+    panelCollapsed: false,
     floorplanName: DEMO.name,
-    appBuildTag: 'v6-no-penetration',
+    appBuildTag: 'v7-panel-rotate',
     selectedId: null,
     selectedItem: null,
     hasIssues: false,
@@ -115,7 +116,7 @@ Page({
     // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
     if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
-      this.setData({ appBuildTag: 'v6-no-penetration' });
+      this.setData({ appBuildTag: 'v7-panel-rotate' });
     } else {
       this.room = { width: 4.2, depth: 3.6, height: 2.8 };
       this.items = [];
@@ -142,7 +143,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: demo.name,
-      appBuildTag: 'v6-no-penetration',
+      appBuildTag: 'v7-panel-rotate',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -479,6 +480,38 @@ Page({
     this.setData({ issueExpanded: !this.data.issueExpanded });
   },
 
+  onTogglePanel: function () {
+    const self = this;
+    const next = !this.data.panelCollapsed;
+    this.setData({ panelCollapsed: next }, function () {
+      if (typeof wx === 'undefined' || typeof wx.createSelectorQuery !== 'function') {
+        return;
+      }
+      const query = wx.createSelectorQuery();
+      if (!query || typeof query.in !== 'function' || typeof query.select !== 'function') {
+        return;
+      }
+      query.in(self).select('#scene').fields({ node: true, size: true, rect: true }).exec(function (res) {
+        const info = res && res[0];
+        if (!info) return;
+        self.canvasLeft = info.rect ? info.rect.left : 0;
+        self.canvasTop = info.rect ? info.rect.top : 0;
+        if (info.node) self.canvas = info.node;
+        if (!self.renderer) return;
+        let dpr = 2;
+        try {
+          const win = wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync();
+          dpr = (win && win.pixelRatio) || 2;
+        } catch (e) {
+          dpr = 2;
+        }
+        self.renderer.setViewport(info.width, info.height, dpr);
+        self.renderer.fitToRoom(self.room, false);
+        self.redraw();
+      });
+    });
+  },
+
   onSwitchTab: function (e) {
     const tab = e.currentTarget.dataset.tab;
     this.setData({ panelTab: tab });
@@ -556,30 +589,107 @@ Page({
     return null;
   },
 
+  rotateItemTo: function (item, targetRotation) {
+    if (!item) return false;
+    const prevRotation = item.rotation || 0;
+    const prevX = item.x;
+    const prevY = item.y;
+    item.rotation = ((Number(targetRotation) || 0) % 360 + 360) % 360;
+    if (isPlacementValid(item, this.items, this.room, this.floorplan, getItemDimensions)) {
+      this.redraw();
+      return true;
+    }
+    // 若旋转后的家具当前已经越出房间/分区边界（贴墙穿墙），保持原有行为直接撤销
+    if (!isPlacementValid(item, [], this.room, this.floorplan, getItemDimensions)) {
+      item.rotation = prevRotation;
+      item.x = prevX;
+      item.y = prevY;
+      this.redraw();
+      return false;
+    }
+    const radii = [0.06, 0.12, 0.2, 0.3, 0.45, 0.65, 0.85, 1.1, 1.4];
+    const directionCount = 24;
+    const hasRooms = !!(this.floorplan && Array.isArray(this.floorplan.rooms) && this.floorplan.rooms.length);
+    const originRoom = hasRooms ? getRoomAt(this.floorplan, prevX, prevY) : null;
+    const originRoomId = originRoom ? originRoom.id : null;
+    const maxX = (this.room ? this.room.width : 0) + 1.5;
+    const maxY = (this.room ? this.room.depth : 0) + 1.5;
+    let best = null;
+    let bestDistSq = Infinity;
+    for (let ri = 0; ri < radii.length; ri++) {
+      const r = radii[ri];
+      for (let di = 0; di < directionCount; di++) {
+        const angle = (Math.PI * 2 * di) / directionCount;
+        const cx = prevX + r * Math.cos(angle);
+        const cy = prevY + r * Math.sin(angle);
+        if (cx < -1.5 || cx > maxX || cy < -1.5 || cy > maxY) continue;
+        if (hasRooms) {
+          const candidateRoom = getRoomAt(this.floorplan, cx, cy);
+          const candidateRoomId = candidateRoom ? candidateRoom.id : null;
+          if (candidateRoomId !== originRoomId) continue;
+        }
+        const candidate = Object.assign({}, item, { x: cx, y: cy });
+        if (!isPlacementValid(candidate, this.items, this.room, this.floorplan, getItemDimensions)) continue;
+        const dx = cx - prevX;
+        const dy = cy - prevY;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
+          best = { x: cx, y: cy };
+        }
+      }
+    }
+    if (best) {
+      item.x = best.x;
+      item.y = best.y;
+      this.redraw();
+      return true;
+    }
+    const fallbackSpot = findFreeSpot(
+      item,
+      this.items,
+      this.room,
+      this.floorplan,
+      getItemDimensions,
+      { x: prevX, y: prevY }
+    );
+    if (fallbackSpot && Number.isFinite(fallbackSpot.x) && Number.isFinite(fallbackSpot.y)) {
+      const fdx = fallbackSpot.x - prevX;
+      const fdy = fallbackSpot.y - prevY;
+      const nearEnough = fdx * fdx + fdy * fdy <= 1.6 * 1.6;
+      let sameRoom = true;
+      if (hasRooms) {
+        const fallbackRoom = getRoomAt(this.floorplan, fallbackSpot.x, fallbackSpot.y);
+        sameRoom = !!(fallbackRoom && fallbackRoom.id === originRoomId);
+      }
+      if (nearEnough && sameRoom) {
+        item.x = fallbackSpot.x;
+        item.y = fallbackSpot.y;
+        this.redraw();
+        return true;
+      }
+    }
+    item.rotation = prevRotation;
+    item.x = prevX;
+    item.y = prevY;
+    this.redraw();
+    return false;
+  },
+
   onRotateSelected: function (e) {
     const item = this.findSelected();
     if (!item) return;
     const delta = Number(e.currentTarget.dataset.delta) || 0;
-    const prevRotation = item.rotation;
-    item.rotation = (item.rotation + delta + 360) % 360;
-    if (!isPlacementValid(item, this.items, this.room, this.floorplan, getItemDimensions)) {
-      item.rotation = prevRotation;
-      if (typeof wx !== 'undefined' && wx.showToast) {
-        wx.showToast({ title: '旋转会穿墙或与其它家具重叠', icon: 'none' });
-      }
+    const ok = this.rotateItemTo(item, (item.rotation || 0) + delta);
+    if (!ok && typeof wx !== 'undefined' && wx.showToast) {
+      wx.showToast({ title: '旋转会穿墙或与其它家具重叠', icon: 'none' });
     }
-    this.redraw();
   },
 
   onAngleChanging: function (e) {
     const item = this.findSelected();
     if (!item) return;
-    const prevRotation = item.rotation;
-    item.rotation = Number(e.detail.value) || 0;
-    if (!isPlacementValid(item, this.items, this.room, this.floorplan, getItemDimensions)) {
-      item.rotation = prevRotation;
-    }
-    this.redraw();
+    this.rotateItemTo(item, Number(e.detail.value) || 0);
   },
 
   onDuplicateSelected: function () {

@@ -3,7 +3,7 @@
     <view class="room-chip">
       <text class="room-chip-label">{{floorplanName ? floorplanName : '房间'}}</text>
       <text class="room-chip-value">{{room.width}} × {{room.depth}} × {{room.height}} m</text>
-      <view class="api-note">v6-no-penetration · 9.8×13.4m 户型 Demo</view>
+      <view class="api-note">v7-panel-rotate · 家具旋转避让 + 面板收起 · 9.8×13.4m 户型 Demo</view>
     </view>
     <view class="view-switch">
       <view class="switch-item {{viewMode === 'iso' ? 'active' : ''}}" data-mode="iso" bindtap="onSwitchView">3D 轴测</view>
@@ -35,10 +35,19 @@
       <view class="tool-btn" bindtap="onResetView">◎</view>
     </view>
 
-    <view class="canvas-hint">{{viewMode === 'iso' ? '拖动家具自动避让墙与家具 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具自动避让墙与家具'}}</view>
+    <view wx:if="{{!panelCollapsed}}" class="canvas-hint">{{viewMode === 'iso' ? '拖动家具自动避让墙与家具 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具自动避让墙与家具'}}</view>
+
+    <view wx:if="{{panelCollapsed && selectedItem}}" class="mini-selected-tools">
+      <view class="mini-tool-btn" data-delta="-90" bindtap="onRotateSelected">−90°</view>
+      <view class="mini-tool-btn" data-delta="90" bindtap="onRotateSelected">+90°</view>
+      <view class="mini-tool-btn" bindtap="onDuplicateSelected">复制</view>
+      <view class="mini-tool-btn danger" bindtap="onDeleteSelected">删除</view>
+    </view>
+
+    <view class="panel-toggle" bindtap="onTogglePanel">{{panelCollapsed ? '展开面板' : '收起面板'}}</view>
   </view>
 
-  <view class="selected-bar">
+  <view wx:if="{{!panelCollapsed}}" class="selected-bar">
     <block wx:if="{{selectedItem}}">
       <view class="selected-info">
         <text class="selected-name">{{selectedItem.name}}</text>
@@ -61,7 +70,7 @@
     </block>
   </view>
 
-  <view class="bottom-panel">
+  <view wx:if="{{!panelCollapsed}}" class="bottom-panel">
     <view class="panel-tabs">
       <view class="panel-tab {{panelTab === 'furniture' ? 'active' : ''}}" data-tab="furniture" bindtap="onSwitchTab">家具库</view>
       <view class="panel-tab {{panelTab === 'room' ? 'active' : ''}}" data-tab="room" bindtap="onSwitchTab">房间尺寸</view>
@@ -137,7 +146,7 @@
     </view>
   </view>
 
-  <view class="action-bar">
+  <view wx:if="{{!panelCollapsed}}" class="action-bar">
     <view class="action-btn" bindtap="onClearItems">
       <text class="action-icon">⌫</text>
       <text>清空</text>
