@@ -1,0 +1,301 @@
+'use strict';
+
+/**
+ * 平面图解析与几何自洽校验测试（Node 内置测试运行器，无额外依赖）
+ * 运行方式：node --test tests/floorplan-parser.test.js
+ */
+// 间接加载 Node 内置模块，避免小程序编译器把本测试文件当作业务代码静态解析
+const nodeBuiltin = (name) => require('node:' + name);
+const assert = nodeBuiltin('assert/strict');
+const { test } = nodeBuiltin('test');
+
+const parser = require('../utils/floorplan-parser');
+const sceneSpec = require('../utils/scene-spec');
+const floorplan = require('../utils/floorplan');
+const models = require('../utils/models');
+
+function assertClose(actual, expected, eps) {
+  const tolerance = eps === undefined ? 1e-6 : eps;
+  assert.ok(
+    Math.abs(actual - expected) <= tolerance,
+    'expected ' + actual + ' to be within ' + tolerance + ' of ' + expected
+  );
+}
+
+function makeRaw() {
+  return {
+    confidence: 0.9,
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [
+      { id: 'a', name: '客厅', x: 0, y: 0, width: 2, depth: 3 },
+      { id: 'b', name: '卧室', x: 2, y: 0, width: 2, depth: 3 },
+    ],
+    dimensionChain: { x: [2, 2], y: [3] },
+  };
+}
+
+test('floorplan-parser: normalizeRawFloorplan 2 位小数、生成墙段且可喂给摆放校验', () => {
+  const raw = {
+    bounds: { width: 4.004, depth: 3.0, height: 2.8 },
+    rooms: [
+      { id: 'a', name: 'A', x: 0.001, y: 0, width: 2.333, depth: 3 },
+      { id: 'b', name: 'B', x: 2.333, y: 0, width: 1.667, depth: 3 },
+    ],
+    dimensionChain: { x: [2.333, 1.667], y: [3] },
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  assert.equal(spec.version, '1.0');
+  assert.equal(spec.units, 'meter');
+  assert.equal(spec.bounds.width, 4);
+  assert.equal(spec.bounds.depth, 3);
+  assert.equal(spec.bounds.height, 2.8);
+  assert.equal(spec.rooms[0].x, 0);
+  assert.equal(spec.rooms[0].width, 2.33);
+  assert.equal(spec.rooms[1].x, 2.33);
+  assert.equal(spec.rooms[1].width, 1.67);
+  assert.deepStrictEqual(spec.dimensionChain, { x: [2.33, 1.67], y: [3] });
+  assert.ok(spec.walls.length > 0);
+  assert.equal(spec.sources.floorplan.status, 'validated');
+  assert.equal(sceneSpec.validateSceneSpec(spec).valid, true);
+  const geo = parser.validateGeometry(spec);
+  assert.equal(geo.valid, true, JSON.stringify(geo.errors));
+  assert.equal(geo.metrics.chainError, 0);
+  assert.equal(geo.metrics.overlapCount, 0);
+  assert.ok(geo.metrics.wallCount > 0);
+
+  // 可直接喂给现有 checkFloorplanPlacement
+  const fp = sceneSpec.toFloorplan(spec);
+  assert.equal(fp.rooms.length, 2);
+  const placement = floorplan.checkFloorplanPlacement(
+    [],
+    fp,
+    models.getItemDimensions
+  );
+  assert.equal(placement.valid, true);
+
+  // 支持 JSON 字符串 / Markdown 代码块
+  const fromString = parser.normalizeRawFloorplan('```json\n' + JSON.stringify(raw) + '\n```');
+  assert.equal(fromString.bounds.width, 4);
+  assert.equal(fromString.rooms[0].width, 2.33);
+
+  // 显式 walls 保留，degenerate 墙由 validateGeometry 检出
+  const withWalls = parser.normalizeRawFloorplan({
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [{ id: 'a', name: 'A', x: 0, y: 0, width: 4, depth: 3 }],
+    dimensionChain: { x: [4], y: [3] },
+    walls: [{ x1: 0, y1: 0, x2: 0, y2: 0, exterior: true }],
+  });
+  assert.equal(withWalls.walls.length, 1);
+  assert.equal(withWalls.sources.floorplan.status, 'needs_review');
+  const wallGeo = parser.validateGeometry(withWalls);
+  assert.equal(wallGeo.valid, false);
+  assert.equal(wallGeo.metrics.wallCount, 1);
+  assert.ok(wallGeo.errors.some((e) => /WALL_DEGENERATE/.test(e)));
+});
+
+test('floorplan-parser: validateGeometry 9.8x13.4 golden case 100% 通过', () => {
+  const fp = floorplan.getDemoFloorplan();
+  const spec = sceneSpec.fromFloorplan(fp);
+  const base = parser.validateGeometry(spec);
+  assert.equal(base.valid, true, JSON.stringify(base.errors));
+  assert.deepStrictEqual(base.errors, []);
+  assert.deepStrictEqual(Object.keys(base.metrics).sort(), [
+    'areaError',
+    'chainError',
+    'overlapCount',
+    'wallCount',
+  ]);
+  assert.equal(base.metrics.chainError, 0);
+  assert.equal(base.metrics.overlapCount, 0);
+  assert.equal(base.metrics.wallCount, 43);
+  // 非矩形轮廓存在凹口/井道：净房间面积 110.165，外框 131.32
+  assertClose(base.metrics.areaError, 21.155, 1e-3);
+  assert.ok(base.warnings.some((w) => /AREA_UNDERCOVERAGE/.test(w)));
+  assert.ok(base.warnings.some((w) => /MISSING_DIMENSION_CHAIN/.test(w)));
+
+  // 挂上 demo 的两条尺寸链后闭合误差为 0
+  const withChain = sceneSpec.normalizeSceneSpec(spec);
+  withChain.dimensionChain = {
+    x: [2.3, 0.65, 2.65, 3.3, 0.9],
+    y: [5.6, 2.2, 2.25, 3.35],
+  };
+  const golden = parser.validateGeometry(withChain);
+  assert.equal(golden.valid, true, JSON.stringify(golden.errors));
+  assert.equal(golden.metrics.chainError, 0);
+  assert.equal(
+    golden.warnings.some((w) => /MISSING_DIMENSION_CHAIN/.test(w)),
+    false
+  );
+
+  // 绝对坐标形式尺寸链（2.30→2.95→5.60→8.90→9.80）同样闭合
+  const absolute = sceneSpec.normalizeSceneSpec(withChain);
+  absolute.dimensionChain = {
+    x: [2.3, 2.95, 5.6, 8.9, 9.8],
+    y: [0, 5.6, 7.8, 10.05, 13.4],
+  };
+  const absoluteGeo = parser.validateGeometry(absolute);
+  assert.equal(absoluteGeo.valid, true);
+  assert.equal(absoluteGeo.metrics.chainError, 0);
+});
+
+test('floorplan-parser: 尺寸链不闭合、重叠、越界、面积偏差与退化墙', () => {
+  // 尺寸链不闭合：2+1=3 ≠ 4
+  const badChainRaw = makeRaw();
+  badChainRaw.dimensionChain = { x: [2, 1], y: [3] };
+  const badChain = parser.validateGeometry(
+    parser.normalizeRawFloorplan(badChainRaw)
+  );
+  assert.equal(badChain.valid, false);
+  assertClose(badChain.metrics.chainError, 1);
+  assert.ok(badChain.errors.some((e) => /CHAIN_CLOSURE/.test(e)));
+
+  // 分区重叠：A 0~2.5 与 B 2~4 重叠 0.5×3=1.5 m²
+  const overlapRaw = makeRaw();
+  overlapRaw.rooms = [
+    { id: 'a', name: 'A', x: 0, y: 0, width: 2.5, depth: 3 },
+    { id: 'b', name: 'B', x: 2, y: 0, width: 2, depth: 3 },
+  ];
+  const overlap = parser.validateGeometry(parser.normalizeRawFloorplan(overlapRaw));
+  assert.equal(overlap.valid, false);
+  assert.equal(overlap.metrics.overlapCount, 1);
+  assert.ok(overlap.errors.some((e) => /ROOM_OVERLAP/.test(e)));
+
+  // 相邻共边允许
+  const touching = parser.validateGeometry(parser.normalizeRawFloorplan(makeRaw()));
+  assert.equal(touching.valid, true);
+  assert.equal(touching.metrics.overlapCount, 0);
+
+  // 房间越界
+  const outRaw = makeRaw();
+  outRaw.rooms = [
+    { id: 'a', name: 'A', x: 3, y: 0, width: 2, depth: 3 },
+  ];
+  outRaw.dimensionChain = { x: [2], y: [3] };
+  const outOfBounds = parser.validateGeometry(parser.normalizeRawFloorplan(outRaw));
+  assert.equal(outOfBounds.valid, false);
+  assert.ok(outOfBounds.errors.some((e) => /ROOM_OUT_OF_BOUNDS/.test(e)));
+  assert.ok(outOfBounds.errors.some((e) => /AREA_MISMATCH/.test(e)));
+
+  // 严重面积缺失：0.5×0.5 填 10×10 外框
+  const areaRaw = {
+    bounds: { width: 10, depth: 10, height: 2.8 },
+    rooms: [{ id: 'tiny', name: '小间', x: 0, y: 0, width: 5, depth: 5 }],
+    dimensionChain: { x: [5, 5], y: [5, 5] },
+  };
+  const areaResult = parser.validateGeometry(parser.normalizeRawFloorplan(areaRaw));
+  assert.equal(areaResult.valid, false);
+  assertClose(areaResult.metrics.areaError, 75);
+  assert.equal(areaResult.metrics.chainError, 0);
+  assert.ok(areaResult.errors.some((e) => /AREA_MISMATCH/.test(e)));
+
+  // 房间宽深非法
+  const invalidRoomRaw = {
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [{ id: 'bad', name: '坏房间', x: 0, y: 0, width: -1, depth: 3 }],
+  };
+  const invalidRoom = parser.validateGeometry(
+    parser.normalizeRawFloorplan(invalidRoomRaw)
+  );
+  assert.equal(invalidRoom.valid, false);
+  assert.ok(invalidRoom.errors.some((e) => /INVALID_ROOM/.test(e)));
+});
+
+test('floorplan-parser: crossCheckResults 一致时无 diff，分歧项降级置信度', () => {
+  const baseRaw = makeRaw();
+  const same = parser.crossCheckResults(baseRaw, makeRaw());
+  assert.equal(same.agree, true);
+  assert.equal(same.diffCount, 0);
+  assert.deepStrictEqual(same.diffs, []);
+  assert.equal(same.downgrades.length, 0);
+  assert.equal(same.confidence, 0.9);
+  assert.equal(same.matchRate, 1);
+  assert.deepStrictEqual(same.fieldConfidence, {});
+
+  // 尺寸/位置分歧：bound width 4 -> 4.2，B.x 2 -> 2.2，尺寸链 x 2+2 -> 2.2+2
+  const secondaryRaw = makeRaw();
+  secondaryRaw.confidence = 0.7;
+  secondaryRaw.bounds.width = 4.2;
+  secondaryRaw.rooms[1].x = 2.2;
+  secondaryRaw.dimensionChain.x = [2.2, 2];
+  const diff = parser.crossCheckResults(baseRaw, secondaryRaw);
+  assert.equal(diff.agree, false);
+  assert.ok(diff.diffCount >= 2);
+  assert.equal(diff.diffs.length, diff.diffCount);
+  assert.deepStrictEqual(diff.disagreements, diff.diffs);
+  assert.equal(diff.downgrades.length, diff.diffCount);
+  assert.equal(diff.confidenceDowngrades.length, diff.diffCount);
+
+  const boundsDiff = diff.diffs.find((d) => d.field === 'bounds.width');
+  assert.ok(boundsDiff);
+  assert.equal(boundsDiff.primary, 4);
+  assert.equal(boundsDiff.secondary, 4.2);
+  assertClose(boundsDiff.delta, 0.2);
+  assert.equal(boundsDiff.category, 'bounds');
+
+  const roomDiff = diff.diffs.find((d) => d.field === 'rooms.b.x');
+  assert.ok(roomDiff, JSON.stringify(diff.diffs));
+  assert.equal(roomDiff.primary, 2);
+  assert.equal(roomDiff.secondary, 2.2);
+  assertClose(roomDiff.delta, 0.2);
+  assert.equal(roomDiff.category, 'rooms');
+
+  assert.equal(diff.primaryConfidence, 0.9);
+  assert.equal(diff.secondaryConfidence, 0.7);
+  assert.ok(diff.confidence < 0.8);
+  assert.ok(diff.fieldConfidence['bounds.width'] < 0.8);
+  for (let i = 0; i < diff.downgrades.length; i++) {
+    const item = diff.downgrades[i];
+    assert.ok(item.to >= 0.05 && item.to <= 1);
+    assert.ok(item.to < item.from);
+    assert.equal(typeof item.reason, 'string');
+  }
+
+  // 缺房间：主模型有 b，第二模型没有
+  const missingRoomRaw = makeRaw();
+  missingRoomRaw.confidence = 0.7;
+  missingRoomRaw.rooms = [missingRoomRaw.rooms[0]];
+  missingRoomRaw.dimensionChain = { x: [2], y: [3] };
+  const missing = parser.crossCheckResults(baseRaw, missingRoomRaw);
+  assert.equal(missing.agree, false);
+  const missingDiff = missing.diffs.find((d) => d.field === 'rooms.b');
+  assert.ok(missingDiff);
+  assert.equal(missingDiff.secondary, null);
+  assert.equal(missingDiff.severity, 'high');
+  assert.ok(missing.matchRate < 1);
+  assert.ok(missing.downgrades.some((d) => d.field === 'rooms.b'));
+
+  // 字符串 JSON 输入也可校验
+  assert.equal(
+    parser.crossCheckResults(JSON.stringify(baseRaw), makeRaw()).agree,
+    true
+  );
+});
+
+test('floorplan-parser: 非法输入不抛错并返回可判定的无效结果', () => {
+  const nullSpec = parser.normalizeRawFloorplan(null);
+  assert.equal(typeof nullSpec, 'object');
+  assert.equal(nullSpec.version, '1.0');
+  assert.deepStrictEqual(nullSpec.rooms, []);
+  assert.equal(nullSpec.sources.floorplan.status, 'needs_review');
+  assert.equal(parser.validateGeometry(nullSpec).valid, false);
+  assert.equal(parser.validateGeometry(null).valid, false);
+  assert.equal(parser.validateGeometry('not-a-spec').valid, false);
+
+  const badJsonSpec = parser.normalizeRawFloorplan('{bad json');
+  assert.equal(badJsonSpec.sources.floorplan.status, 'needs_review');
+  assert.equal(parser.validateGeometry(badJsonSpec).valid, false);
+
+  const empty = parser.validateGeometry(parser.normalizeRawFloorplan({}));
+  assert.equal(empty.valid, false);
+  assert.ok(empty.errors.some((e) => /NO_ROOMS/.test(e)));
+  assert.ok(empty.errors.some((e) => /INVALID_BOUNDS/.test(e)));
+  assert.equal(typeof empty.metrics.chainError, 'number');
+  assert.equal(typeof empty.metrics.areaError, 'number');
+  assert.equal(typeof empty.metrics.overlapCount, 'number');
+  assert.equal(typeof empty.metrics.wallCount, 'number');
+
+  const nullCheck = parser.crossCheckResults(null, makeRaw());
+  assert.equal(nullCheck.agree, false);
+  assert.ok(nullCheck.diffCount > 0);
+  assert.ok(nullCheck.confidence <= 0.8);
+});

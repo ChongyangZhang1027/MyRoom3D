@@ -1,0 +1,949 @@
+'use strict';
+
+/**
+ * 平面图识别结果解析与几何自洽校验（Phase 1 / P1-1 ~ P1-3）
+ * -------------------------------------------------------------
+ * 纯确定性函数，不做任何 VLM / 网络调用；不依赖 Node 内置模块。
+ * - normalizeRawFloorplan(raw): VLM JSON -> 2 位小数 SceneSpec
+ * - validateGeometry(spec): 尺寸链闭合 / 面积 / 重叠 / 越界 / 墙段校验
+ * - crossCheckResults(primary, secondary): 双模型字段级 diff 与置信度降级
+ */
+const { createSceneSpec, parseConfidence } = require('./scene-spec');
+const { buildWallSegments } = require('./floorplan');
+
+const GEOM_EPS = 0.01; // 1cm：尺寸链闭合与越界容差
+const OVERLAP_EPS = 0.005; // 0.5cm：相邻共边允许
+const AREA_EPS = 0.01; // 0.01 m²
+const AREA_DEFICIT_RATIO = 0.2; // 允许 <=20% 未分区/井道/退台面积
+const DEFAULT_ROOM_COLORS = ['#e6f0fa', '#f6e7d7', '#f1e8f7', '#f8eedb', '#e3f4f1', '#edf2e4'];
+const FURNITURE_SOURCES = ['preset', 'photo', 'video', 'manual'];
+
+function round2(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return 0;
+  const r = Math.round((n + (n >= 0 ? 1e-9 : -1e-9)) * 100) / 100;
+  return r === 0 ? 0 : r;
+}
+
+function round4(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return 0;
+  const r = Math.round((n + (n >= 0 ? 1e-9 : -1e-9)) * 10000) / 10000;
+  return r === 0 ? 0 : r;
+}
+
+function toNumber(value) {
+  if (typeof value === 'number') return isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function isFiniteNumber(value) {
+  return typeof value === 'number' && isFinite(value);
+}
+
+function clone(value) {
+  if (Array.isArray(value)) return value.map(clone);
+  if (value && typeof value === 'object') {
+    const out = {};
+    Object.keys(value).forEach(function (key) {
+      out[key] = clone(value[key]);
+    });
+    return out;
+  }
+  return value;
+}
+
+function parseRawInput(raw) {
+  let value = raw;
+  if (typeof raw === 'string') {
+    let text = raw.trim();
+    if (text.indexOf('```') === 0) {
+      text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
+    }
+    try {
+      value = JSON.parse(text);
+    } catch (e) {
+      value = null;
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return value;
+}
+
+function normalizeOpenings(openings) {
+  if (!Array.isArray(openings)) return [];
+  return openings
+    .filter(function (item) {
+      return item && typeof item === 'object';
+    })
+    .map(function (item) {
+      const offset = toNumber(item.offset);
+      const width = toNumber(item.width);
+      const height = toNumber(item.height);
+      return {
+        type: typeof item.type === 'string' && item.type ? item.type : 'door',
+        offset: round2(offset === null ? 0 : offset),
+        width: round2(width === null ? 0 : width),
+        height: round2(height === null ? 0 : height),
+      };
+    });
+}
+
+function normalizeRawRooms(rawRooms) {
+  if (!Array.isArray(rawRooms)) return [];
+  const rooms = [];
+  rawRooms.forEach(function (room, index) {
+    if (!room || typeof room !== 'object') return;
+    const x = toNumber(room.x);
+    const y = toNumber(room.y);
+    const width = toNumber(room.width);
+    const depth = toNumber(
+      room.depth !== undefined
+        ? room.depth
+        : room.height !== undefined
+          ? room.height
+          : room.d
+    );
+    if (x === null || y === null || width === null || depth === null) return;
+    rooms.push({
+      id:
+        typeof room.id === 'string' && room.id
+          ? room.id
+          : 'room-' + (index + 1),
+      name:
+        typeof room.name === 'string' && room.name
+          ? room.name
+          : '房间 ' + (index + 1),
+      x: round2(x),
+      y: round2(y),
+      width: round2(width),
+      depth: round2(depth),
+      color:
+        typeof room.color === 'string' && room.color
+          ? room.color
+          : DEFAULT_ROOM_COLORS[index % DEFAULT_ROOM_COLORS.length],
+    });
+  });
+  return rooms;
+}
+
+function normalizeRawWalls(rawWalls, rooms) {
+  if (Array.isArray(rawWalls) && rawWalls.length > 0) {
+    const walls = [];
+    rawWalls.forEach(function (wall) {
+      if (!wall || typeof wall !== 'object') return;
+      let x1 = null;
+      let y1 = null;
+      let x2 = null;
+      let y2 = null;
+      if (wall.start && wall.end) {
+        x1 = toNumber(wall.start.x);
+        y1 = toNumber(wall.start.y);
+        x2 = toNumber(wall.end.x);
+        y2 = toNumber(wall.end.y);
+      } else if (wall.from && wall.to) {
+        x1 = toNumber(wall.from.x);
+        y1 = toNumber(wall.from.y);
+        x2 = toNumber(wall.to.x);
+        y2 = toNumber(wall.to.y);
+      } else {
+        x1 = toNumber(wall.x1 !== undefined ? wall.x1 : wall.x);
+        y1 = toNumber(wall.y1 !== undefined ? wall.y1 : wall.y);
+        x2 = toNumber(wall.x2);
+        y2 = toNumber(wall.y2);
+      }
+      if (x1 === null || y1 === null || x2 === null || y2 === null) return;
+      walls.push({
+        x1: round2(x1),
+        y1: round2(y1),
+        x2: round2(x2),
+        y2: round2(y2),
+        exterior: !!wall.exterior,
+        openings: normalizeOpenings(wall.openings),
+      });
+    });
+    if (walls.length > 0) return walls;
+  }
+  if (rooms.length > 0) {
+    return buildWallSegments({ rooms: rooms }).map(function (seg) {
+      return {
+        x1: round2(seg.x1),
+        y1: round2(seg.y1),
+        x2: round2(seg.x2),
+        y2: round2(seg.y2),
+        exterior: !!seg.exterior,
+        openings: [],
+      };
+    });
+  }
+  return [];
+}
+
+function numberList(list) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const nums = [];
+  for (let i = 0; i < list.length; i++) {
+    const n = toNumber(list[i]);
+    if (n === null) return null;
+    nums.push(round2(n));
+  }
+  return nums;
+}
+
+function diffPositions(positions, implicitZero) {
+  let points = positions;
+  if (implicitZero && points.length > 0 && points[0] > 1e-9) {
+    points = [0].concat(points);
+  }
+  const segments = [];
+  for (let i = 1; i < points.length; i++) {
+    segments.push(round2(points[i] - points[i - 1]));
+  }
+  return segments;
+}
+
+/**
+ * 将多种尺寸链表示统一成“分段长度数组”。
+ * 支持：
+ *   [2.3, 0.65, 2.65, 3.3, 0.9]          // 分段
+ *   [0, 2.3, 2.95, 5.6, 8.9, 9.8]        // 绝对坐标（含 0）
+ *   [2.3, 2.95, 5.6, 8.9, 9.8]           // 绝对坐标（隐含 0 起点）
+ *   { segments: [...] } / { positions: [...] }
+ */
+function parseChainEntry(value, target) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' || typeof value === 'string') {
+    const n = toNumber(value);
+    return n === null ? null : [round2(n)];
+  }
+  if (Array.isArray(value)) {
+    const list = numberList(value);
+    if (!list) return null;
+    if (list.length === 1) return [list[0]];
+    let monotonic = true;
+    for (let i = 1; i < list.length; i++) {
+      if (list[i] < list[i - 1] - 1e-9) {
+        monotonic = false;
+        break;
+      }
+    }
+    const last = list[list.length - 1];
+    if (monotonic && target > 0 && Math.abs(last - target) <= GEOM_EPS + 0.001) {
+      return diffPositions(list, true);
+    }
+    if (monotonic && Math.abs(list[0]) <= 1e-9) {
+      return diffPositions(list, false);
+    }
+    return list;
+  }
+  if (typeof value === 'object') {
+    const segmentKeys = ['segments', 'values', 'lengths', 'parts', 'chain'];
+    for (let i = 0; i < segmentKeys.length; i++) {
+      if (value[segmentKeys[i]] !== undefined) {
+        const segs = numberList(value[segmentKeys[i]]);
+        return segs;
+      }
+    }
+    const positionKeys = ['positions', 'points', 'coords'];
+    for (let i = 0; i < positionKeys.length; i++) {
+      if (value[positionKeys[i]] !== undefined) {
+        const positions = numberList(value[positionKeys[i]]);
+        if (!positions) return null;
+        if (positions.length === 1) return [positions[0]];
+        const last = positions[positions.length - 1];
+        const implicitZero =
+          target > 0 &&
+          Math.abs(last - target) <= GEOM_EPS + 0.001 &&
+          positions[0] > 1e-9;
+        return diffPositions(positions, implicitZero);
+      }
+    }
+    if (value.total !== undefined) {
+      const total = toNumber(value.total);
+      return total === null ? null : [round2(total)];
+    }
+    if (value.value !== undefined) return parseChainEntry(value.value, target);
+  }
+  return null;
+}
+
+function normalizeDimensionChain(rawChain, width, depth) {
+  if (!rawChain || typeof rawChain !== 'object') return null;
+  let xValue;
+  let yValue;
+  if (Array.isArray(rawChain)) {
+    xValue = rawChain;
+  } else {
+    if (rawChain.xSegments !== undefined) xValue = { segments: rawChain.xSegments };
+    else if (rawChain.x_segments !== undefined) xValue = { segments: rawChain.x_segments };
+    else if (rawChain.widthSegments !== undefined) xValue = { segments: rawChain.widthSegments };
+    else if (rawChain.x !== undefined) xValue = rawChain.x;
+    else if (rawChain.width !== undefined) xValue = rawChain.width;
+    else if (rawChain.horizontal !== undefined) xValue = rawChain.horizontal;
+
+    if (rawChain.ySegments !== undefined) yValue = { segments: rawChain.ySegments };
+    else if (rawChain.y_segments !== undefined) yValue = { segments: rawChain.y_segments };
+    else if (rawChain.depthSegments !== undefined) yValue = { segments: rawChain.depthSegments };
+    else if (rawChain.y !== undefined) yValue = rawChain.y;
+    else if (rawChain.depth !== undefined) yValue = rawChain.depth;
+    else if (rawChain.vertical !== undefined) yValue = rawChain.vertical;
+  }
+  const chain = {};
+  const xSegments = parseChainEntry(xValue, width);
+  if (xSegments && xSegments.length > 0) chain.x = xSegments;
+  const ySegments = parseChainEntry(yValue, depth);
+  if (ySegments && ySegments.length > 0) chain.y = ySegments;
+  return Object.keys(chain).length > 0 ? chain : null;
+}
+
+/**
+ * VLM JSON -> 归一化 SceneSpec（全部尺寸保留 2 位小数）。
+ * 输入无效时不抛错，返回带 errors 的 SceneSpec（sources.floorplan.status='needs_review'）。
+ */
+function normalizeRawFloorplan(raw) {
+  const src = parseRawInput(raw);
+  const rooms = normalizeRawRooms(src.rooms !== undefined ? src.rooms : src.room);
+  const boundsRaw =
+    src.bounds && typeof src.bounds === 'object' ? src.bounds : {};
+  let width = toNumber(boundsRaw.width !== undefined ? boundsRaw.width : src.width);
+  let depth = toNumber(
+    boundsRaw.depth !== undefined
+      ? boundsRaw.depth
+      : boundsRaw.breadth !== undefined
+        ? boundsRaw.breadth
+        : src.depth
+  );
+  let height = toNumber(boundsRaw.height !== undefined ? boundsRaw.height : src.height);
+  if (width === null && rooms.length > 0) {
+    width = rooms.reduce(function (max, room) {
+      return Math.max(max, room.x + room.width);
+    }, 0);
+  }
+  if (depth === null && rooms.length > 0) {
+    depth = rooms.reduce(function (max, room) {
+      return Math.max(max, room.y + room.depth);
+    }, 0);
+  }
+  if (width === null) width = 0;
+  if (depth === null) depth = 0;
+  if (height === null || height <= 0) height = 2.9;
+  const bounds = {
+    width: round2(width),
+    depth: round2(depth),
+    height: round2(height),
+  };
+  const walls = normalizeRawWalls(src.walls !== undefined ? src.walls : src.wallSegments, rooms);
+  const chain = normalizeDimensionChain(
+    src.dimensionChain !== undefined
+      ? src.dimensionChain
+      : src.dimension_chain !== undefined
+        ? src.dimension_chain
+        : src.chains,
+    bounds.width,
+    bounds.depth
+  );
+  const sourceFloorplan =
+    src.sources && src.sources.floorplan && typeof src.sources.floorplan === 'object'
+      ? src.sources.floorplan
+      : {};
+  const confidenceRaw =
+    src.confidence !== undefined ? src.confidence : sourceFloorplan.confidence;
+  const confidence =
+    confidenceRaw !== undefined ? parseConfidence(confidenceRaw, 0.8) : 0.8;
+  const parsedAt =
+    typeof src.parsedAt === 'string'
+      ? src.parsedAt
+      : typeof sourceFloorplan.parsedAt === 'string'
+        ? sourceFloorplan.parsedAt
+        : new Date().toISOString();
+  const spec = createSceneSpec({
+    sources: {
+      floorplan: {
+        status: typeof src.status === 'string' ? src.status : 'parsed',
+        confidence: confidence,
+        parsedAt: parsedAt,
+        assetId:
+          typeof src.assetId === 'string'
+            ? src.assetId
+            : sourceFloorplan.assetId || null,
+      },
+    },
+    bounds: bounds,
+    rooms: rooms,
+    walls: walls,
+  });
+  if (chain) spec.dimensionChain = chain;
+  if (src.meta && typeof src.meta === 'object') spec.meta = clone(src.meta);
+  if (Array.isArray(src.furniture)) {
+    // 复用 SceneSpec 的家具归一化，保证结构化输出契约一致
+    const normalized = createSceneSpec(
+      Object.assign({}, spec, { furniture: src.furniture })
+    );
+    spec.furniture = normalized.furniture;
+  }
+  const geometry = validateGeometry(spec);
+  spec.sources.floorplan.status = geometry.valid ? 'validated' : 'needs_review';
+  return spec;
+}
+
+function chainEntryFor(chain, axis) {
+  if (!chain || typeof chain !== 'object') return undefined;
+  if (Array.isArray(chain)) return axis === 'x' ? chain : undefined;
+  if (axis === 'x') {
+    if (chain.x !== undefined) return chain.x;
+    if (chain.width !== undefined) return chain.width;
+    if (chain.horizontal !== undefined) return chain.horizontal;
+    return undefined;
+  }
+  if (chain.y !== undefined) return chain.y;
+  if (chain.depth !== undefined) return chain.depth;
+  if (chain.vertical !== undefined) return chain.vertical;
+  return undefined;
+}
+
+/**
+ * 几何自洽校验（P1-2）。
+ * 返回 { valid, errors, warnings, metrics: { chainError, areaError, overlapCount, wallCount } }
+ */
+function validateGeometry(spec) {
+  const errors = [];
+  const warnings = [];
+  const metrics = { chainError: 0, areaError: 0, overlapCount: 0, wallCount: 0 };
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    return {
+      valid: false,
+      errors: ['INVALID_SPEC: 需要 SceneSpec 或户型对象'],
+      warnings: [],
+      metrics: metrics,
+    };
+  }
+  const bounds = spec.bounds && typeof spec.bounds === 'object' ? spec.bounds : null;
+  const boundsValid = !!(
+    bounds &&
+    isFiniteNumber(bounds.width) &&
+    isFiniteNumber(bounds.depth) &&
+    bounds.width > 0 &&
+    bounds.depth > 0
+  );
+  if (!boundsValid) {
+    errors.push('INVALID_BOUNDS: bounds.width/depth 需为正有限数');
+  }
+  const roomsRaw = Array.isArray(spec.rooms) ? spec.rooms : [];
+  if (roomsRaw.length === 0) {
+    errors.push('NO_ROOMS: 缺少房间分区');
+  }
+  const validRooms = [];
+  const seenIds = {};
+  roomsRaw.forEach(function (room, index) {
+    const tag = room && room.id ? room.id : '#' + index;
+    if (!room || typeof room !== 'object') {
+      errors.push('INVALID_ROOM: rooms[' + index + '] 不是对象');
+      return;
+    }
+    const coordsOk =
+      isFiniteNumber(room.x) &&
+      isFiniteNumber(room.y) &&
+      isFiniteNumber(room.width) &&
+      isFiniteNumber(room.depth);
+    if (!coordsOk) {
+      errors.push('INVALID_ROOM: 房间 ' + tag + ' 坐标/尺寸非有限数');
+      return;
+    }
+    if (room.width <= 0 || room.depth <= 0) {
+      errors.push('INVALID_ROOM: 房间 ' + tag + ' 宽深需大于 0');
+      return;
+    }
+    if (room.id && seenIds[room.id]) {
+      warnings.push('DUPLICATE_ROOM_ID: 房间 id 重复 ' + room.id);
+    }
+    if (room.id) seenIds[room.id] = true;
+    if (boundsValid) {
+      const overflow = Math.max(
+        0,
+        -room.x,
+        -room.y,
+        room.x + room.width - bounds.width,
+        room.y + room.depth - bounds.depth
+      );
+      if (overflow > GEOM_EPS) {
+        errors.push(
+          'ROOM_OUT_OF_BOUNDS: 房间 ' +
+            tag +
+            ' 超出外框 ' +
+            round4(overflow) +
+            ' m'
+        );
+      }
+    }
+    validRooms.push(room);
+  });
+
+  // 重叠检测（相邻共边允许）
+  for (let i = 0; i < validRooms.length; i++) {
+    for (let j = i + 1; j < validRooms.length; j++) {
+      const a = validRooms[i];
+      const b = validRooms[j];
+      const overlapX =
+        Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      const overlapY =
+        Math.min(a.y + a.depth, b.y + b.depth) - Math.max(a.y, b.y);
+      if (overlapX > OVERLAP_EPS && overlapY > OVERLAP_EPS) {
+        metrics.overlapCount += 1;
+        errors.push(
+          'ROOM_OVERLAP: 房间 ' +
+            (a.id || '#' + i) +
+            ' 与 ' +
+            (b.id || '#' + j) +
+            ' 重叠 ' +
+            round4(overlapX * overlapY) +
+            ' m²'
+        );
+      }
+    }
+  }
+
+  // 面积自洽：总面积应覆盖外框；非矩形轮廓的凹口/井道允许 <=20% 未分区空间
+  const totalRoomArea = validRooms.reduce(function (sum, room) {
+    return sum + room.width * room.depth;
+  }, 0);
+  if (boundsValid) {
+    const boundsArea = bounds.width * bounds.depth;
+    metrics.areaError = round4(Math.abs(totalRoomArea - boundsArea));
+    const diff = totalRoomArea - boundsArea;
+    if (diff > AREA_EPS) {
+      errors.push(
+        'AREA_MISMATCH: 房间总面积 ' +
+          round4(totalRoomArea) +
+          ' m² 超过外框面积 ' +
+          round4(boundsArea) +
+          ' m²'
+      );
+    } else if (diff < -AREA_EPS) {
+      const deficit = -diff;
+      if (deficit > boundsArea * AREA_DEFICIT_RATIO + AREA_EPS) {
+        errors.push(
+          'AREA_MISMATCH: 房间总面积 ' +
+            round4(totalRoomArea) +
+            ' m² 与外框面积 ' +
+            round4(boundsArea) +
+            ' m² 相差 ' +
+            round4(deficit) +
+            ' m²（超过 ' +
+            Math.round(AREA_DEFICIT_RATIO * 100) +
+            '% 容差）'
+        );
+      } else {
+        warnings.push(
+          'AREA_UNDERCOVERAGE: 未分区/井道/退台面积 ' +
+            round4(deficit) +
+            ' m²（占外框 ' +
+            round4((deficit / boundsArea) * 100) +
+            '%），在容差内'
+        );
+      }
+    }
+  }
+
+  // 尺寸链闭合
+  const chain =
+    spec.dimensionChain !== undefined
+      ? spec.dimensionChain
+      : spec.floorplan && typeof spec.floorplan === 'object'
+        ? spec.floorplan.dimensionChain
+        : undefined;
+  let chainAxisChecked = 0;
+  if (chain && typeof chain === 'object') {
+    const axes = [
+      { axis: 'x', target: boundsValid ? bounds.width : 0 },
+      { axis: 'y', target: boundsValid ? bounds.depth : 0 },
+    ];
+    axes.forEach(function (item) {
+      const entry = chainEntryFor(chain, item.axis);
+      if (entry === undefined) return;
+      chainAxisChecked += 1;
+      const segments = parseChainEntry(entry, item.target);
+      if (!segments || segments.length === 0) {
+        errors.push('INVALID_DIMENSION_CHAIN: ' + item.axis + ' 尺寸链格式无效');
+        return;
+      }
+      const sum = round4(
+        segments.reduce(function (acc, value) {
+          return acc + value;
+        }, 0)
+      );
+      if (!boundsValid) return;
+      const err = round4(Math.abs(sum - item.target));
+      if (err > metrics.chainError) metrics.chainError = err;
+      if (err > GEOM_EPS) {
+        errors.push(
+          'CHAIN_CLOSURE: ' +
+            item.axis +
+            ' 尺寸链之和 ' +
+            sum +
+            ' m ≠ 外框 ' +
+            item.target +
+            ' m（差 ' +
+            err +
+            ' m）'
+        );
+      }
+    });
+    if (chainAxisChecked === 0) {
+      warnings.push('MISSING_DIMENSION_CHAIN: 未提供尺寸链');
+    } else if (chainAxisChecked < 2) {
+      warnings.push('MISSING_DIMENSION_CHAIN: 仅提供单轴尺寸链');
+    }
+  } else {
+    warnings.push('MISSING_DIMENSION_CHAIN: 未提供尺寸链');
+  }
+
+  // 墙段非退化
+  const walls = Array.isArray(spec.walls) ? spec.walls : [];
+  metrics.wallCount = walls.length;
+  if (!Array.isArray(spec.walls) || walls.length === 0) {
+    warnings.push('NO_WALLS: 缺少墙段');
+  }
+  walls.forEach(function (wall, index) {
+    if (
+      !wall ||
+      typeof wall !== 'object' ||
+      !isFiniteNumber(wall.x1) ||
+      !isFiniteNumber(wall.y1) ||
+      !isFiniteNumber(wall.x2) ||
+      !isFiniteNumber(wall.y2)
+    ) {
+      errors.push('WALL_INVALID: walls[' + index + '] 端点无效');
+      return;
+    }
+    const dx = wall.x2 - wall.x1;
+    const dy = wall.y2 - wall.y1;
+    const length = Math.sqrt(dx * dx + dy * dy);
+    if (length <= OVERLAP_EPS) {
+      errors.push('WALL_DEGENERATE: walls[' + index + '] 长度为 0');
+    } else if (Math.abs(dx) > OVERLAP_EPS && Math.abs(dy) > OVERLAP_EPS) {
+      warnings.push('WALL_DIAGONAL: walls[' + index + '] 非水平/垂直墙段');
+    }
+  });
+
+  return {
+    valid: errors.length === 0,
+    errors: errors,
+    warnings: warnings,
+    metrics: metrics,
+  };
+}
+
+function readInputConfidence(input, fallback) {
+  let value = input;
+  if (typeof input === 'string') {
+    try {
+      value = JSON.parse(input.trim());
+    } catch (e) {
+      value = null;
+    }
+  }
+  if (!value || typeof value !== 'object') return fallback;
+  if (
+    value.sources &&
+    value.sources.floorplan &&
+    value.sources.floorplan.confidence !== undefined
+  ) {
+    return parseConfidence(value.sources.floorplan.confidence, fallback);
+  }
+  if (value.confidence !== undefined) {
+    return parseConfidence(value.confidence, fallback);
+  }
+  return fallback;
+}
+
+function wallKey(wall) {
+  const firstIsSmaller =
+    wall.x1 < wall.x2 || (wall.x1 === wall.x2 && wall.y1 <= wall.y2);
+  const p1 = firstIsSmaller ? [wall.x1, wall.y1] : [wall.x2, wall.y2];
+  const p2 = firstIsSmaller ? [wall.x2, wall.y2] : [wall.x1, wall.y1];
+  return (
+    [round2(p1[0]), round2(p1[1]), round2(p2[0]), round2(p2[1])].join(',') +
+    ':' +
+    (wall.exterior ? '1' : '0')
+  );
+}
+
+/**
+ * 双模型交叉校验（P1-1）：输出字段级 diff 与置信度降级建议。
+ */
+function crossCheckResults(primary, secondary, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const tolerance = isFiniteNumber(opts.tolerance) ? opts.tolerance : 0.01;
+  const primaryConfidence = readInputConfidence(primary, 0.8);
+  const secondaryConfidence = readInputConfidence(secondary, 0.8);
+  const primarySpec = normalizeRawFloorplan(primary);
+  const secondarySpec = normalizeRawFloorplan(secondary);
+  const diffs = [];
+
+  function addDiff(field, category, primaryValue, secondaryValue, extra) {
+    const detail = extra || {};
+    diffs.push({
+      field: field,
+      path: field,
+      category: category,
+      primary: primaryValue === undefined ? null : primaryValue,
+      secondary: secondaryValue === undefined ? null : secondaryValue,
+      delta: isFiniteNumber(detail.delta) ? round4(detail.delta) : null,
+      severity: detail.severity || 'medium',
+      message: detail.message || field + ' 不一致',
+    });
+  }
+
+  function compareNumber(field, category, primaryValue, secondaryValue, highThreshold) {
+    const p = isFiniteNumber(primaryValue) ? round2(primaryValue) : null;
+    const s = isFiniteNumber(secondaryValue) ? round2(secondaryValue) : null;
+    if (p === null || s === null) {
+      if (p !== s) {
+        addDiff(field, category, p, s, {
+          severity: 'high',
+          message: field + ' 存在缺失或非法数值',
+        });
+      }
+      return;
+    }
+    const delta = Math.abs(p - s);
+    if (delta > tolerance) {
+      addDiff(field, category, p, s, {
+        delta: delta,
+        severity: delta >= (highThreshold || 0.2) ? 'high' : 'medium',
+        message: field + ' 偏差 ' + round4(delta) + ' m',
+      });
+    }
+  }
+
+  // bounds
+  ['width', 'depth', 'height'].forEach(function (axis) {
+    const pValue =
+      primarySpec.bounds && isFiniteNumber(primarySpec.bounds[axis])
+        ? primarySpec.bounds[axis]
+        : null;
+    const sValue =
+      secondarySpec.bounds && isFiniteNumber(secondarySpec.bounds[axis])
+        ? secondarySpec.bounds[axis]
+        : null;
+    if (axis === 'height' && pValue === sValue) return;
+    compareNumber('bounds.' + axis, 'bounds', pValue, sValue, 0.2);
+  });
+
+  // rooms：按 id -> name -> index 匹配
+  const pRooms = primarySpec.rooms;
+  const sRooms = secondarySpec.rooms;
+  const pToS = pRooms.map(function () {
+    return -1;
+  });
+  const usedSecondary = sRooms.map(function () {
+    return false;
+  });
+  function matchRooms(predicate) {
+    for (let i = 0; i < pRooms.length; i++) {
+      if (pToS[i] >= 0) continue;
+      for (let j = 0; j < sRooms.length; j++) {
+        if (usedSecondary[j]) continue;
+        if (predicate(pRooms[i], sRooms[j], i, j)) {
+          pToS[i] = j;
+          usedSecondary[j] = true;
+          break;
+        }
+      }
+    }
+  }
+  matchRooms(function (p, s) {
+    return p.id === s.id;
+  });
+  matchRooms(function (p, s) {
+    return !!p.name && p.name === s.name;
+  });
+  for (let i = 0; i < pRooms.length; i++) {
+    if (pToS[i] < 0 && i < sRooms.length && !usedSecondary[i]) {
+      pToS[i] = i;
+      usedSecondary[i] = true;
+    }
+  }
+  const matchedCount = pToS.filter(function (index) {
+    return index >= 0;
+  }).length;
+  pRooms.forEach(function (pRoom, i) {
+    const j = pToS[i];
+    if (j < 0) {
+      addDiff(
+        'rooms.' + pRoom.id,
+        'rooms',
+        { id: pRoom.id, name: pRoom.name, x: pRoom.x, y: pRoom.y, width: pRoom.width, depth: pRoom.depth },
+        null,
+        { severity: 'high', message: '第二模型缺少房间 ' + (pRoom.name || pRoom.id) }
+      );
+      return;
+    }
+    const sRoom = sRooms[j];
+    if (pRoom.name !== sRoom.name) {
+      addDiff(
+        'rooms.' + pRoom.id + '.name',
+        'rooms',
+        pRoom.name,
+        sRoom.name,
+        { severity: 'low', message: '房间名称不一致' }
+      );
+    }
+    ['x', 'y', 'width', 'depth'].forEach(function (field) {
+      compareNumber(
+        'rooms.' + pRoom.id + '.' + field,
+        'rooms',
+        pRoom[field],
+        sRoom[field],
+        0.2
+      );
+    });
+  });
+  sRooms.forEach(function (sRoom, j) {
+    if (usedSecondary[j]) return;
+    addDiff(
+      'rooms.' + sRoom.id,
+      'rooms',
+      null,
+      { id: sRoom.id, name: sRoom.name, x: sRoom.x, y: sRoom.y, width: sRoom.width, depth: sRoom.depth },
+      { severity: 'high', message: '第二模型多出房间 ' + (sRoom.name || sRoom.id) }
+    );
+  });
+
+  // dimensionChain
+  const pChainRaw = primarySpec.dimensionChain;
+  const sChainRaw = secondarySpec.dimensionChain;
+  ['x', 'y'].forEach(function (axis) {
+    const pEntry = chainEntryFor(pChainRaw, axis);
+    const sEntry = chainEntryFor(sChainRaw, axis);
+    if (pEntry === undefined && sEntry === undefined) return;
+    const target =
+      axis === 'x'
+        ? primarySpec.bounds && primarySpec.bounds.width
+        : primarySpec.bounds && primarySpec.bounds.depth;
+    const pSegments = parseChainEntry(pEntry, target) || null;
+    const sSegments = parseChainEntry(sEntry, target) || null;
+    if (!pSegments || !sSegments) {
+      addDiff(
+        'dimensionChain.' + axis,
+        'dimensionChain',
+        pSegments,
+        sSegments,
+        { severity: 'medium', message: axis + ' 尺寸链仅一侧提供或格式不一致' }
+      );
+      return;
+    }
+    let delta = pSegments.length !== sSegments.length ? 0.2 : 0;
+    const len = Math.max(pSegments.length, sSegments.length);
+    for (let i = 0; i < len; i++) {
+      const pv = pSegments[i];
+      const sv = sSegments[i];
+      if (!isFiniteNumber(pv) || !isFiniteNumber(sv)) {
+        delta = Math.max(delta, 0.2);
+      } else {
+        delta = Math.max(delta, Math.abs(pv - sv));
+      }
+    }
+    if (pSegments.length !== sSegments.length || delta > tolerance) {
+      addDiff(
+        'dimensionChain.' + axis,
+        'dimensionChain',
+        pSegments,
+        sSegments,
+        {
+          delta: delta,
+          severity: delta >= 0.2 ? 'high' : 'medium',
+          message: axis + ' 尺寸链不一致',
+        }
+      );
+    }
+  });
+
+  // walls（忽略顺序）
+  const pWallKeys = (primarySpec.walls || []).map(wallKey);
+  const sWallKeys = (secondarySpec.walls || []).map(wallKey);
+  const pWallSet = {};
+  const sWallSet = {};
+  pWallKeys.forEach(function (key) {
+    pWallSet[key] = (pWallSet[key] || 0) + 1;
+  });
+  sWallKeys.forEach(function (key) {
+    sWallSet[key] = (sWallSet[key] || 0) + 1;
+  });
+  const missingWalls = [];
+  const extraWalls = [];
+  Object.keys(pWallSet).forEach(function (key) {
+    const diffCount = pWallSet[key] - (sWallSet[key] || 0);
+    for (let i = 0; i < diffCount; i++) missingWalls.push(key);
+  });
+  Object.keys(sWallSet).forEach(function (key) {
+    const diffCount = sWallSet[key] - (pWallSet[key] || 0);
+    for (let i = 0; i < diffCount; i++) extraWalls.push(key);
+  });
+  if (missingWalls.length > 0 || extraWalls.length > 0) {
+    addDiff(
+      'walls',
+      'walls',
+      { count: pWallKeys.length, missing: missingWalls.slice(0, 10) },
+      { count: sWallKeys.length, extra: extraWalls.slice(0, 10) },
+      {
+        delta: Math.max(missingWalls.length, extraWalls.length),
+        severity: missingWalls.length + extraWalls.length >= 3 ? 'high' : 'medium',
+        message:
+          '墙段不一致：主模型缺少 ' +
+          extraWalls.length +
+          ' 段、多出 ' +
+          missingWalls.length +
+          ' 段',
+      }
+    );
+  }
+
+  const baseConfidence = round4((primaryConfidence + secondaryConfidence) / 2);
+  const downgrades = [];
+  const fieldConfidence = {};
+  let penalty = 0;
+  diffs.forEach(function (diff) {
+    const factor = diff.severity === 'high' ? 0.5 : diff.severity === 'medium' ? 0.7 : 0.9;
+    const to = round4(Math.max(0.05, baseConfidence * factor));
+    fieldConfidence[diff.field] = to;
+    downgrades.push({
+      field: diff.field,
+      path: diff.path,
+      from: baseConfidence,
+      to: to,
+      severity: diff.severity,
+      reason: diff.message,
+    });
+    penalty += diff.severity === 'high' ? 0.25 : diff.severity === 'medium' ? 0.12 : 0.05;
+  });
+  const confidence = round4(Math.max(0.05, baseConfidence - penalty));
+  const uniqueRooms = pRooms.length + sRooms.length - matchedCount;
+  const matchRate =
+    uniqueRooms === 0 ? 1 : round4(matchedCount / uniqueRooms);
+  return {
+    agree: diffs.length === 0,
+    diffCount: diffs.length,
+    diffs: diffs,
+    disagreements: diffs,
+    downgrades: downgrades,
+    confidenceDowngrades: downgrades,
+    confidence: confidence,
+    fieldConfidence: fieldConfidence,
+    primaryConfidence: primaryConfidence,
+    secondaryConfidence: secondaryConfidence,
+    matchRate: matchRate,
+  };
+}
+
+module.exports = {
+  normalizeRawFloorplan,
+  validateGeometry,
+  crossCheckResults,
+  parseChainEntry,
+  normalizeDimensionChain,
+};
