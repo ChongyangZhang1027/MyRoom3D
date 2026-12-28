@@ -24,4 +24,6 @@ jobs:
       - name: Upload experience version
         env:
           WEAPP_UPLOAD_KEY: ${{ secrets.WEAPP_UPLOAD_KEY }}
-        run: node scripts/upload-weapp.js
+        run: |
+          echo "GitHub Actions exit IP: $(curl -sS --max-time 15 https://api.ipify.org || echo unknown)" >> "$GITHUB_STEP_SUMMARY"
+          node scripts/upload-weapp.js
