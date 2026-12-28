@@ -130,7 +130,7 @@ function createRenderer(canvas, ctx, width, height) {
     const availW = Math.max(120, r.width - 72);
     const availH = Math.max(120, r.height - 96);
     const s = Math.min(availW / Math.max(0.5, maxX - minX), availH / Math.max(0.5, maxY - minY));
-    r.scale = clamp(s, 22, 190);
+    r.scale = clamp(s, 12, 240);
     updateOrigin();
   }
 
@@ -153,12 +153,13 @@ function createRenderer(canvas, ctx, width, height) {
   }
 
   function rotateView(deltaDeg) {
+    if (r.mode === 'top') return;
     r.yaw += deltaDeg * Math.PI / 180;
-    fitToRoom(r.room, true);
+    updateOrigin();
   }
 
   function zoomBy(factor) {
-    r.scale = clamp(r.scale * factor, 22, 190);
+    r.scale = clamp(r.scale * factor, 8, 600);
     updateOrigin();
   }
 

@@ -16,15 +16,16 @@ function roundCoord(v) {
 const ROOMS = [
   { id: 'activity', name: '活动室', x: 0, y: 0, width: 2.9, depth: 5.6, color: '#f6e7d7' },
   { id: 'living', name: '起居室', x: 2.9, y: 0, width: 3.7, depth: 5.6, color: '#e6f0fa' },
-  { id: 'bedroom-south', name: '卧室(下)', x: 6.6, y: 0, width: 3.2, depth: 5.6, color: '#f1e8f7' },
-  { id: 'dining', name: '餐厅', x: 2.9, y: 5.6, width: 3.1, depth: 4.45, color: '#f8eedb' },
-  { id: 'bath-south', name: '卫生间(下)', x: 6.0, y: 5.6, width: 1.5, depth: 2.2, color: '#e3f4f1' },
-  { id: 'stairs', name: '楼梯间', x: 7.5, y: 5.6, width: 2.3, depth: 2.2, color: '#eceff3' },
-  { id: 'utility', name: '家政', x: 6.0, y: 7.8, width: 0.8, depth: 2.25, color: '#edf2e4' },
-  { id: 'bath-north', name: '卫生间(上)', x: 6.8, y: 7.8, width: 0.7, depth: 2.25, color: '#e3f4f1' },
-  { id: 'kitchen', name: '厨房', x: 0.65, y: 10.05, width: 2.65, depth: 3.35, color: '#fbe9e7' },
-  { id: 'bedroom-north', name: '卧室(上)', x: 3.3, y: 10.05, width: 3.3, depth: 3.35, color: '#f1e8f7' },
-  { id: 'balcony', name: '阳台/设备', x: 6.6, y: 10.05, width: 0.9, depth: 3.35, color: '#e8f1e6' },
+  { id: 'bedroom-south', name: '卧室(下)', x: 6.6, y: 0, width: 3.2, depth: 4.5, color: '#f1e8f7' },
+  { id: 'bedroom-vestibule', name: '卧室入口前室', x: 6.6, y: 4.5, width: 2.4, depth: 1.1, color: '#eef2f7' },
+  { id: 'stairs', name: '楼梯', x: 9.0, y: 4.5, width: 0.8, depth: 1.1, color: '#eceff3' },
+  { id: 'shaft', name: '井道/电梯井', x: 0, y: 5.6, width: 2.3, depth: 2.2, color: '#edf1f5' },
+  { id: 'dining', name: '餐厅', x: 2.3, y: 5.6, width: 4.13, depth: 4.45, color: '#f8eedb' },
+  { id: 'utility', name: '家政', x: 6.43, y: 5.6, width: 1.02, depth: 2.2, color: '#edf2e4' },
+  { id: 'bath-south', name: '卫生间(下)', x: 7.45, y: 5.6, width: 2.35, depth: 2.2, color: '#e3f4f1' },
+  { id: 'bath-north', name: '卫生间(上)', x: 6.9, y: 7.8, width: 2.0, depth: 2.25, color: '#e3f4f1' },
+  { id: 'kitchen', name: '厨房', x: 2.95, y: 10.05, width: 2.65, depth: 3.35, color: '#fbe9e7' },
+  { id: 'bedroom-north', name: '卧室(上)', x: 5.6, y: 10.05, width: 3.3, depth: 3.35, color: '#f1e8f7' },
 ];
 
 /**
@@ -60,28 +61,28 @@ const DEMO_ITEMS = [
   makeDemoItem('demo-living-tv-stand', 'tv-stand', 4.75, 3.0),
 
   // 卧室(下)：双人床 + 衣柜
-  makeDemoItem('demo-bedroom-south-bed', 'bed', 7.6, 1.2),
-  makeDemoItem('demo-bedroom-south-wardrobe', 'wardrobe', 7.6, 3.2),
+  makeDemoItem('demo-bedroom-south-bed', 'bed', 7.75, 1.25),
+  makeDemoItem('demo-bedroom-south-wardrobe', 'wardrobe', 7.65, 3.5),
 
   // 餐厅：餐桌 + 4 把餐椅
-  makeDemoItem('demo-dining-table', 'dining-table', 4.45, 7.4),
-  makeDemoItem('demo-dining-chair-north', 'chair', 4.45, 8.2),
-  makeDemoItem('demo-dining-chair-south', 'chair', 4.45, 6.6),
-  makeDemoItem('demo-dining-chair-west', 'chair', 3.35, 7.4),
-  makeDemoItem('demo-dining-chair-east', 'chair', 5.55, 7.4),
+  makeDemoItem('demo-dining-table', 'dining-table', 4.35, 7.6),
+  makeDemoItem('demo-dining-chair-north', 'chair', 4.35, 8.25),
+  makeDemoItem('demo-dining-chair-south', 'chair', 4.35, 6.95),
+  makeDemoItem('demo-dining-chair-west', 'chair', 3.4, 7.6),
+  makeDemoItem('demo-dining-chair-east', 'chair', 5.3, 7.6),
 
   // 厨房：目录无橱柜，书架作为橱柜/储物柜替代
-  makeDemoItem('demo-kitchen-bookshelf', 'bookshelf', 1.3, 10.5),
+  makeDemoItem('demo-kitchen-bookshelf', 'bookshelf', 3.55, 12.5),
 
   // 卧室(上)：双人床 + 衣柜
-  makeDemoItem('demo-bedroom-north-bed', 'bed', 4.3, 11.15),
-  makeDemoItem('demo-bedroom-north-wardrobe', 'wardrobe', 4.3, 12.6),
+  makeDemoItem('demo-bedroom-north-bed', 'bed', 7.25, 11.3),
+  makeDemoItem('demo-bedroom-north-wardrobe', 'wardrobe', 7.75, 12.95),
 ];
 
 const DEMO_FLOORPLAN = {
   id: 'demo-floorplan',
   name: '默认户型 Demo',
-  sourceNote: '依据用户平面图 9800×13400 mm（底部分段 2900/3700/3200，右侧分段 3350/2250/2200/5600，层高 2900 mm）换算生成。',
+  sourceNote: '依据用户平面图 9800×13400 mm 按 7500 尺寸链 2.30→2.95→5.60→8.90→9.80（2.30+0.65+2.65+3.30+0.90=9.80）标定；纵向 0/5.60/7.80/10.05/13.40，层高 2900 mm。楼梯位于右下卧室东北角，餐厅与起居室在 y=5.60 敞开连通。',
   bounds: { width: 9.8, depth: 13.4, height: 2.9 },
   rooms: ROOMS.map(function (room) {
     return {

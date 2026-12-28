@@ -21,11 +21,15 @@ function assertClose(actual, expected, eps) {
   );
 }
 
-test('floorplan: 户型数据完整、分区包含判断正确', () => {
+test('floorplan: 户型数据完整、分区坐标与尺寸链闭合', () => {
   const fp = floorplan.getDemoFloorplan();
   assert.ok(fp && fp.id && fp.name && fp.sourceNote);
   assert.deepStrictEqual(fp.bounds, { width: 9.8, depth: 13.4, height: 2.9 });
-  assert.equal(fp.rooms.length, 11);
+  assert.equal(fp.rooms.length, 12);
+  assert.match(fp.sourceNote, /7500/);
+  assert.match(fp.sourceNote, /2\.30→2\.95→5\.60→8\.90→9\.80/);
+  assert.match(fp.sourceNote, /楼梯/);
+  assert.match(fp.sourceNote, /敞开连通/);
 
   const roomIds = {};
   for (const room of fp.rooms) {
@@ -37,20 +41,64 @@ test('floorplan: 户型数据完整、分区包含判断正确', () => {
     assert.ok(found && found.id === room.id, '分区中心应落在自身分区内: ' + room.name);
   }
 
-  const living = fp.rooms.find((r) => r.name === '起居室');
-  assert.deepStrictEqual(
-    { x: living.x, y: living.y, width: living.width, depth: living.depth },
-    { x: 2.9, y: 0, width: 3.7, depth: 5.6 }
-  );
-  const northBed = fp.rooms.find((r) => r.name === '卧室(上)');
-  assert.deepStrictEqual(
-    { x: northBed.x, y: northBed.y, width: northBed.width, depth: northBed.depth },
-    { x: 3.3, y: 10.05, width: 3.3, depth: 3.35 }
-  );
+  const expectedRooms = [
+    { id: 'activity', name: '活动室', x: 0, y: 0, width: 2.9, depth: 5.6 },
+    { id: 'living', name: '起居室', x: 2.9, y: 0, width: 3.7, depth: 5.6 },
+    { id: 'bedroom-south', name: '卧室(下)', x: 6.6, y: 0, width: 3.2, depth: 4.5 },
+    { id: 'bedroom-vestibule', name: '卧室入口前室', x: 6.6, y: 4.5, width: 2.4, depth: 1.1 },
+    { id: 'stairs', name: '楼梯', x: 9.0, y: 4.5, width: 0.8, depth: 1.1 },
+    { id: 'shaft', name: '井道/电梯井', x: 0, y: 5.6, width: 2.3, depth: 2.2 },
+    { id: 'dining', name: '餐厅', x: 2.3, y: 5.6, width: 4.13, depth: 4.45 },
+    { id: 'utility', name: '家政', x: 6.43, y: 5.6, width: 1.02, depth: 2.2 },
+    { id: 'bath-south', name: '卫生间(下)', x: 7.45, y: 5.6, width: 2.35, depth: 2.2 },
+    { id: 'bath-north', name: '卫生间(上)', x: 6.9, y: 7.8, width: 2.0, depth: 2.25 },
+    { id: 'kitchen', name: '厨房', x: 2.95, y: 10.05, width: 2.65, depth: 3.35 },
+    { id: 'bedroom-north', name: '卧室(上)', x: 5.6, y: 10.05, width: 3.3, depth: 3.35 },
+  ];
+  for (const expected of expectedRooms) {
+    const room = fp.rooms.find((r) => r.id === expected.id);
+    assert.ok(room, '缺少分区: ' + expected.name);
+    assert.equal(room.name, expected.name);
+    assertClose(room.x, expected.x);
+    assertClose(room.y, expected.y);
+    assertClose(room.width, expected.width);
+    assertClose(room.depth, expected.depth);
+  }
+
+  // 任意两个分区不得重叠（相邻共边允许）
+  for (let i = 0; i < fp.rooms.length; i++) {
+    for (let j = i + 1; j < fp.rooms.length; j++) {
+      const a = fp.rooms[i];
+      const b = fp.rooms[j];
+      const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      const overlapY = Math.min(a.y + a.depth, b.y + b.depth) - Math.max(a.y, b.y);
+      assert.ok(
+        overlapX <= 1e-9 || overlapY <= 1e-9,
+        '分区重叠: ' + a.name + ' 与 ' + b.name
+      );
+    }
+  }
+
+  // 底部尺寸链：2.30 + 0.65 + 2.65 + 3.30 + 0.90 = 9.80
+  const xChain = [2.3, 2.95, 5.6, 8.9, 9.8];
+  const xParts = [];
+  for (let i = 1; i < xChain.length; i++) xParts.push(xChain[i] - xChain[i - 1]);
+  assertClose(xParts[0], 0.65);
+  assertClose(xParts[1], 2.65);
+  assertClose(xParts[2], 3.3);
+  assertClose(xParts[3], 0.9);
+  assertClose(xChain[0] + xParts.reduce((sum, v) => sum + v, 0), 9.8);
+  assertClose(fp.bounds.width, 9.8);
+  assertClose(xChain[xChain.length - 1] - xChain[0], 7.5);
+
+  // 纵向尺寸链：0 / 5.60 / 7.80 / 10.05 / 13.40
+  const yChain = [0, 5.6, 7.8, 10.05, 13.4];
+  assertClose(yChain[yChain.length - 1] - yChain[0], 13.4);
+  assertClose(fp.bounds.depth, 13.4);
 
   // 中部左侧凹口与顶排右侧退台不属于任何分区
   assert.equal(floorplan.getRoomAt(fp, 2.0, 8.5), null);
-  assert.equal(floorplan.getRoomAt(fp, 8.5, 11.5), null);
+  assert.equal(floorplan.getRoomAt(fp, 9.3, 11.5), null);
   // 整体外轮廓之外
   assert.equal(floorplan.getRoomAt(fp, -0.5, 1), null);
   assert.equal(floorplan.getRoomAt(fp, 10, 14), null);
@@ -82,19 +130,33 @@ test('floorplan: 墙段生成去重且区分内外墙', () => {
   }
   assert.ok(exteriorCount > 0 && interiorCount > 0);
 
-  // 起居室与餐厅之间的共享墙只生成一段，且标记为内墙
+  // 起居室与餐厅在 y=5.60 的共享边只生成一段内墙
   const shared = segments.filter((s) =>
-    s.x1 === 2.9 && s.x2 === 6.0 && s.y1 === 5.6 && s.y2 === 5.6
+    s.x1 === 2.9 && s.x2 === 6.43 && s.y1 === 5.6 && s.y2 === 5.6
   );
   assert.equal(shared.length, 1);
   assert.equal(shared[0].exterior, false);
 
-  // 餐厅与卫生间(下)之间的共享墙 x=6.0, y=5.6~7.8 也是唯一内墙
+  // 餐厅与家政之间的共享墙 x=6.43, y=5.6~7.8 也是唯一内墙
   const sharedVertical = segments.filter((s) =>
-    s.x1 === 6.0 && s.x2 === 6.0 && s.y1 === 5.6 && s.y2 === 7.8
+    s.x1 === 6.43 && s.x2 === 6.43 && s.y1 === 5.6 && s.y2 === 7.8
   );
   assert.equal(sharedVertical.length, 1);
   assert.equal(sharedVertical[0].exterior, false);
+
+  // 活动室与起居室之间的共享墙 x=2.9, y=0~5.6
+  const activityLiving = segments.filter((s) =>
+    s.x1 === 2.9 && s.x2 === 2.9 && s.y1 === 0 && s.y2 === 5.6
+  );
+  assert.equal(activityLiving.length, 1);
+  assert.equal(activityLiving[0].exterior, false);
+
+  // 卧室(下)与入口前室之间的共享墙 y=4.5, x=6.6~9.0
+  const vestibuleWall = segments.filter((s) =>
+    s.x1 === 6.6 && s.x2 === 9.0 && s.y1 === 4.5 && s.y2 === 4.5
+  );
+  assert.equal(vestibuleWall.length, 1);
+  assert.equal(vestibuleWall[0].exterior, false);
 
   // 底部外墙
   const bottom = segments.filter((s) =>
@@ -103,9 +165,9 @@ test('floorplan: 墙段生成去重且区分内外墙', () => {
   assert.equal(bottom.length, 1);
   assert.equal(bottom[0].exterior, true);
 
-  // 顶部外轮廓分段为三段外墙
+  // 顶部外轮廓为厨房与卧室(上)两段外墙
   const topSegments = segments.filter((s) => s.y1 === 13.4 && s.y2 === 13.4);
-  assert.equal(topSegments.length, 3);
+  assert.equal(topSegments.length, 2);
   assert.ok(topSegments.every((s) => s.exterior === true));
 });
 
@@ -141,6 +203,14 @@ test('floorplan: demoItems 默认无边界冲突且互不碰撞', () => {
     Object.keys(result).sort(),
     ['valid', 'issues', 'itemStatus', 'clearances'].sort()
   );
+
+  // 双人床必须位于两个卧室分区内，不能落入入口前室或楼梯
+  const beds = fp.demoItems.filter((item) => item.modelId === 'bed');
+  assert.equal(beds.length, 2);
+  for (const bed of beds) {
+    const room = floorplan.getRoomAt(fp, bed.x, bed.y);
+    assert.ok(room && /^卧室\(/.test(room.name), '双人床应位于卧室内: ' + bed.id);
+  }
 });
 
 test('floorplan: 边界越界、跨分区与家具碰撞校验', () => {
@@ -284,10 +354,18 @@ test('floorplan: 3D 轴测与 2D 平面两种视图渲染不抛错', () => {
   const topFillText = mock.counts.fillText || 0;
   assert.ok(topFillText > isoFillText, '2D 平面应额外绘制分区名与尺寸');
 
-  renderer.rotateView(15);
+  const topScaleBeforeZoom = renderer.state.scale;
   renderer.zoomBy(1.2);
+  assert.ok(renderer.state.scale > topScaleBeforeZoom, '2D 模式下 zoomBy 应放大 scale');
+  const topScaleAfterZoom = renderer.state.scale;
+  const topYaw = renderer.state.yaw;
+  renderer.rotateView(15);
+  assertClose(renderer.state.scale, topScaleAfterZoom, 1e-9);
+  assertClose(renderer.state.yaw, topYaw, 1e-9);
   renderer.render(scene);
   renderer.setMode('iso');
+  renderer.rotateView(15);
+  renderer.zoomBy(1.2);
   renderer.render(scene);
 
   assert.ok(mock.counts.setTransform >= 1);
@@ -308,6 +386,42 @@ test('floorplan: 3D 轴测与 2D 平面两种视图渲染不抛错', () => {
     selectedId: 'a',
   };
   assert.doesNotThrow(() => renderer.render(plainScene));
+});
+
+test('floorplan: 2D 模式双指缩放后 rotateView 不重置 scale', () => {
+  const { createRenderer } = require('../utils/renderer');
+  const fp = floorplan.getDemoFloorplan();
+  const mock = createMockContext();
+  const renderer = createRenderer({ width: 0, height: 0 }, mock.ctx, 375, 667);
+  renderer.setViewport(375, 667, 2);
+  renderer.fitToRoom(fp.bounds, false);
+  renderer.setMode('top');
+
+  const initialScale = renderer.state.scale;
+  renderer.zoomBy(1.2);
+  const zoomedScale = renderer.state.scale;
+  assert.ok(zoomedScale > initialScale, 'zoomBy(1.2) 后 scale 应增大');
+  assertClose(zoomedScale, initialScale * 1.2, 1e-6);
+
+  const yawAfterZoom = renderer.state.yaw;
+  renderer.rotateView(45);
+  assertClose(renderer.state.scale, zoomedScale, 1e-9);
+  assertClose(renderer.state.yaw, yawAfterZoom, 1e-9);
+
+  renderer.render({
+    room: fp.bounds,
+    floorplan: fp,
+    items: fp.demoItems,
+    meshes: {},
+    itemStatus: {},
+    selectedId: null,
+  });
+
+  // 放大上限放宽至 600，缩小下限为 8
+  renderer.zoomBy(100);
+  assertClose(renderer.state.scale, 600);
+  renderer.zoomBy(0.001);
+  assertClose(renderer.state.scale, 8);
 });
 
 test('floorplan: project/screenToWorld 在 3D 与 2D 视图下往返精确', () => {

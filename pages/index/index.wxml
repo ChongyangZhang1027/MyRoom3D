@@ -3,7 +3,7 @@
     <view class="room-chip">
       <text class="room-chip-label">{{floorplanName ? floorplanName : '房间'}}</text>
       <text class="room-chip-value">{{room.width}} × {{room.depth}} × {{room.height}} m</text>
-      <view class="api-note">v3-huxing-demo · 9.8×13.4m 户型 Demo</view>
+      <view class="api-note">v4-huxing-fixed · 9.8×13.4m 户型 Demo</view>
     </view>
     <view class="view-switch">
       <view class="switch-item {{viewMode === 'iso' ? 'active' : ''}}" data-mode="iso" bindtap="onSwitchView">3D 轴测</view>
@@ -82,6 +82,7 @@
           <view class="catalog-add">+</view>
         </view>
       </view>
+      <view class="catalog-spacer"></view>
     </scroll-view>
 
     <scroll-view wx:elif="{{panelTab === 'room'}}" scroll-y class="panel-body">
