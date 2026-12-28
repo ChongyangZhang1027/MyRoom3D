@@ -340,7 +340,8 @@ test('floorplan-recognizer: 注入 requestFn 的失败降级、请求头与代�
   });
   assert.equal(missing.ok, false);
   assert.equal(missing.fallback, 'manual');
-  assert.match(missing.error, /端点/);
+  assert.match(missing.error, /暂不可用/);
+  assert.equal(/端点|配置|密钥|API Key/i.test(missing.error), false);
 
   let seen = null;
   const netFail = await recognizer.recognizeFloorplan({

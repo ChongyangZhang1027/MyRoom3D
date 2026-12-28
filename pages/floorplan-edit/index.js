@@ -9,12 +9,11 @@ const {
   rebuildDerivedWalls,
 } = require('../../utils/floorplan-ambiguity');
 const { recognizeFloorplanDual } = require('../../utils/floorplan-recognizer');
+const { APP_CONFIG, getRecognizeEndpoint } = require('../../utils/app-config');
 const planStore = require('../../utils/plan-store');
 
-const ENDPOINT_KEY = 'floorplan_vlm_endpoint';
-const API_KEY_KEY = 'floorplan_vlm_api_key';
-const MODEL_KEY = 'floorplan_vlm_model';
-const DEFAULT_MODEL = 'deepseek-flash';
+const SERVICE_UNAVAILABLE_MESSAGE =
+  '识别服务暂不可用，可使用「载入示例户型」或手动录入继续';
 const DEMO_CHAIN = {
   x: [2.3, 0.65, 2.65, 3.3, 0.9],
   y: [5.6, 2.2, 2.25, 3.35],
@@ -134,10 +133,6 @@ function buildManualSpec() {
 
 Page({
   data: {
-    endpoint: '',
-    apiKey: '',
-    model: DEFAULT_MODEL,
-    settingsExpanded: false,
     imagePath: '',
     recognizing: false,
     recognizeError: '',
@@ -178,7 +173,6 @@ Page({
     this.dpr = 2;
     this.layout = null;
     this.resizeDrag = null;
-    this.loadSettings();
     this.refreshVersions();
     const activeRes = planStore.getActiveFloorplanVersion();
     if (activeRes && activeRes.data) {
@@ -202,76 +196,7 @@ Page({
     }
   },
 
-  /* ------------------------- 设置与识别 ------------------------- */
-
-  loadSettings: function () {
-    try {
-      const endpoint =
-        typeof wx !== 'undefined' && wx ? wx.getStorageSync(ENDPOINT_KEY) : '';
-      const apiKey =
-        typeof wx !== 'undefined' && wx ? wx.getStorageSync(API_KEY_KEY) : '';
-      const model =
-        typeof wx !== 'undefined' && wx ? wx.getStorageSync(MODEL_KEY) : '';
-      this.setData({
-        endpoint: typeof endpoint === 'string' ? endpoint : '',
-        apiKey: typeof apiKey === 'string' ? apiKey : '',
-        model:
-          typeof model === 'string' && model.trim()
-            ? model
-            : DEFAULT_MODEL,
-      });
-    } catch (e) {
-      this.setData({ endpoint: '', apiKey: '', model: DEFAULT_MODEL });
-    }
-  },
-
-  persistSettings: function () {
-    try {
-      if (typeof wx === 'undefined' || !wx) return;
-      wx.setStorageSync(ENDPOINT_KEY, this.data.endpoint || '');
-      wx.setStorageSync(API_KEY_KEY, this.data.apiKey || '');
-      wx.setStorageSync(MODEL_KEY, this.data.model || DEFAULT_MODEL);
-    } catch (e) {
-      // 本地存储失败时仅提示，不影响后续手动录入
-    }
-  },
-
-  onToggleSettings: function () {
-    this.setData({ settingsExpanded: !this.data.settingsExpanded });
-  },
-
-  onUseDeepSeekPreset: function () {
-    this.setData({
-      endpoint: 'https://api.deepseek.com/chat/completions',
-      model: DEFAULT_MODEL,
-      settingsExpanded: true,
-    });
-    this.persistSettings();
-    this.showToast('已填好 DeepSeek 官方地址，请粘贴 API Key 后点开始识别');
-  },
-
-  onEndpointInput: function (e) {
-    this.setData({ endpoint: e.detail.value || '' });
-  },
-
-  onModelInput: function (e) {
-    this.setData({ model: e.detail.value || '' });
-  },
-
-  onApiKeyInput: function (e) {
-    this.setData({ apiKey: e.detail.value || '' });
-  },
-
-  onSaveSettings: function () {
-    this.persistSettings();
-    this.showToast('设置已保存到本机');
-  },
-
-  onClearSettings: function () {
-    this.setData({ endpoint: '', apiKey: '' });
-    this.persistSettings();
-    this.showToast('已清空识别服务设置');
-  },
+  /* ------------------------- 图片选择与识别 ------------------------- */
 
   onChooseImage: function () {
     const self = this;
@@ -319,30 +244,20 @@ Page({
       this.showToast('请先选择平面图图片');
       return;
     }
-    const endpoint = String(this.data.endpoint || '').trim();
-    if (!endpoint) {
-      this.setData({
-        settingsExpanded: true,
-        recognizeError:
-          '未配置识别服务端点：请展开「识别服务设置」，点「一键填入 DeepSeek 官方服务」并粘贴你的 API Key；或使用手动录入 / 载入示例户型',
-      });
-      this.showToast('请先配置识别服务，已为你展开设置');
-      return;
-    }
     if (this.data.recognizing) return;
-    this.persistSettings();
     this.setData({ recognizing: true, recognizeError: '' });
     recognizeFloorplanDual({
       imagePath: this.data.imagePath,
-      endpoint: endpoint,
-      apiKey: this.data.apiKey || '',
-      model: this.data.model || DEFAULT_MODEL,
+      endpoint: getRecognizeEndpoint(),
+      model: APP_CONFIG.recognizeModel,
       timeoutMs: 60000,
     })
       .then(function (res) {
         if (!res || !res.ok || !res.primary) {
-          const msg = (res && res.error) || '识别失败';
-          self.setData({ recognizing: false, recognizeError: msg });
+          self.setData({
+            recognizing: false,
+            recognizeError: SERVICE_UNAVAILABLE_MESSAGE,
+          });
           self.showToast('识别失败，已降级为手动录入');
           return;
         }
@@ -366,9 +281,11 @@ Page({
           self.showToast('识别完成，请核对并修正');
         }
       })
-      .catch(function (err) {
-        const msg = err && err.message ? err.message : String(err);
-        self.setData({ recognizing: false, recognizeError: msg });
+      .catch(function () {
+        self.setData({
+          recognizing: false,
+          recognizeError: SERVICE_UNAVAILABLE_MESSAGE,
+        });
         self.showToast('识别失败，已降级为手动录入');
       });
   },

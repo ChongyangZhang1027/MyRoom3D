@@ -1,7 +1,7 @@
 <view class="page">
   <view class="hero">
     <text class="hero-title">平面图识别与修正</text>
-    <text class="hero-sub">VLM 双模型识别 → 几何自洽校验 → 人工修正 → 保存版本并载入主场景。识别服务为可选的自备服务，小程序不内置任何密钥。</text>
+    <text class="hero-sub">上传平面图 → 自动识别 → 几何自洽校验 → 人工修正 → 保存版本并载入主场景。识别由服务端完成，无需任何配置。</text>
   </view>
 
   <view class="card">
@@ -19,41 +19,12 @@
       <button class="primary-btn flex-btn" loading="{{recognizing}}" disabled="{{recognizing}}" bindtap="onRecognize">{{recognizing ? '双模型识别中...' : '开始识别'}}</button>
     </view>
     <view wx:if="{{recognizeError}}" class="error-note">{{recognizeError}}</view>
-    <view class="api-note">未配置识别服务时仍可使用下方「手动录入 / 载入示例户型」，识别失败会自动降级为手动修正流程。</view>
-  </view>
-
-  <view class="card">
-    <view class="section-row" bindtap="onToggleSettings">
-      <view class="section-title no-margin">② 识别服务设置（可选 / 自备服务，不内置密钥）</view>
-      <text class="section-toggle">{{settingsExpanded ? '▾ 收起' : '▸ 展开'}}</text>
-    </view>
-    <view wx:if="{{settingsExpanded}}" class="settings-body">
-      <view class="preset-row">
-        <view class="preset-btn" bindtap="onUseDeepSeekPreset">一键填入 DeepSeek 官方服务</view>
-      </view>
-      <view class="form-field">
-        <text class="form-label">模型（可选 / 自备服务，不内置密钥，默认 deepseek-flash）</text>
-        <input class="text-input model-input" type="text" value="{{model}}" bindinput="onModelInput" placeholder="deepseek-flash" />
-      </view>
-      <view class="form-field">
-        <text class="form-label">服务端点 Endpoint（OpenAI 兼容多模态接口）</text>
-        <input class="text-input" type="text" value="{{endpoint}}" bindinput="onEndpointInput" placeholder="例如 https://你的服务地址/v1/chat/completions" />
-      </view>
-      <view class="form-field">
-        <text class="form-label">API Key（仅保存在本机 Storage，不写入代码/日志）</text>
-        <input class="text-input" type="text" password="{{true}}" value="{{apiKey}}" bindinput="onApiKeyInput" placeholder="输入你自己的 API Key（可选留空）" />
-      </view>
-      <view class="inline-actions">
-        <view class="ghost-btn" bindtap="onSaveSettings">保存设置到本机</view>
-        <view class="ghost-btn danger-ghost" bindtap="onClearSettings">清空设置</view>
-      </view>
-      <view class="api-note">凭证只通过 wx.setStorageSync('floorplan_vlm_endpoint' / 'floorplan_vlm_api_key' / 'floorplan_vlm_model') 存储在本机，仅在发起识别请求时放入请求头，不内置、不上传、不打印。</view>
-    </view>
+    <view class="api-note">识别失败时可使用下方「载入示例户型」或「手动录入」继续，不影响后续修正、校验与保存。</view>
   </view>
 
   <view class="card">
     <view class="section-row">
-      <view class="section-title no-margin">③ 分区预览与修正</view>
+      <view class="section-title no-margin">② 分区预览与修正</view>
       <text class="section-tip">点选房间，拖动右边/下边调整尺寸</text>
     </view>
     <view class="canvas-wrap">
@@ -78,7 +49,7 @@
   </view>
 
   <view wx:if="{{issues.length > 0}}" class="card">
-    <view class="section-title">④ 校验与歧义提示（{{issues.length}}）</view>
+    <view class="section-title">③ 校验与歧义提示（{{issues.length}}）</view>
     <view wx:for="{{issues}}" wx:key="key" class="issue-item {{item.severity}}">
       <view class="issue-head">
         <text class="issue-tag">{{item.severityText}}</text>
@@ -91,7 +62,7 @@
   </view>
 
   <view wx:if="{{diffs.length > 0}}" class="card">
-    <view class="section-title">⑤ 双模型差异高亮（{{diffs.length}}）</view>
+    <view class="section-title">④ 双模型差异高亮（{{diffs.length}}）</view>
     <view wx:if="{{primaryConfidenceText || secondaryConfidenceText}}" class="diff-confidence">主识别置信度 {{primaryConfidenceText}} · 独立复核置信度 {{secondaryConfidenceText}}</view>
     <view wx:for="{{diffs}}" wx:key="key" class="diff-item {{item.severity}}">
       <view class="diff-head">

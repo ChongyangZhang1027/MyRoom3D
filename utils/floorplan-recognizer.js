@@ -385,7 +385,9 @@ function recognizeFloorplan(options) {
   const apiKey = typeof opts.apiKey === 'string' ? opts.apiKey : '';
   const imagePath = opts.imagePath;
   if (!endpoint) {
-    return Promise.resolve(failure('未配置识别服务端点，已降级为手动录入'));
+    return Promise.resolve(
+      failure('识别服务暂不可用，请稍后重试或使用示例户型 / 手动录入')
+    );
   }
   if (!imagePath) {
     return Promise.resolve(failure('缺少平面图图片'));
