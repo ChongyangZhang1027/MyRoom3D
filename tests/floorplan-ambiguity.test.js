@@ -433,6 +433,7 @@ test('floorplan-recognizer: recognizeFloorplanDual 调用两次并输出交叉�
     endpoint: 'https://example.invalid/v1/chat/completions',
     apiKey: 'unit-test-secret-key',
     timeoutMs: 1000,
+    skipSecondary: false,
     requestFn: function (options) {
       calls += 1;
       const body = JSON.parse(options.data);
@@ -469,6 +470,58 @@ test('floorplan-recognizer: recognizeFloorplanDual 调用两次并输出交叉�
   });
   assert.equal(failedDual.ok, false);
   assert.equal(failedDual.fallback, 'manual');
+});
+
+test('floorplan-recognizer: 默认 skipSecondary 单次请求且默认超时 90000ms', async () => {
+  const primaryRaw = makeTwoRoomRaw();
+  let calls = 0;
+  let seenTimeout = null;
+  const single = await recognizer.recognizeFloorplanDual({
+    imagePath: '/mock/plan.png',
+    endpoint: 'https://example.invalid/v1/chat/completions',
+    apiKey: 'unit-test-secret-key',
+    requestFn: function (options) {
+      calls += 1;
+      seenTimeout = options.timeout;
+      return {
+        statusCode: 200,
+        data: {
+          choices: [
+            { message: { content: JSON.stringify(primaryRaw) } },
+          ],
+        },
+      };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(single.ok, true);
+  assert.deepStrictEqual(single.primary, primaryRaw);
+  assert.equal(single.secondary, null);
+  assert.equal(single.crossCheck, null);
+  assert.equal(single.mirror, null);
+  assert.equal(recognizer.DEFAULT_TIMEOUT_MS, 90000);
+  assert.equal(seenTimeout, 90000);
+
+  let passedTimeout = null;
+  await recognizer.recognizeFloorplanDual({
+    imagePath: '/mock/plan.png',
+    endpoint: 'https://example.invalid/v1/chat/completions',
+    apiKey: 'unit-test-secret-key',
+    timeoutMs: 12345,
+    skipSecondary: true,
+    requestFn: function (options) {
+      passedTimeout = options.timeout;
+      return {
+        statusCode: 200,
+        data: {
+          choices: [
+            { message: { content: JSON.stringify(primaryRaw) } },
+          ],
+        },
+      };
+    },
+  });
+  assert.equal(passedTimeout, 12345);
 });
 
 test('floorplan-recognizer: 默认模型为 deepseek-flash 且可被 opts.model 覆盖', async () => {

@@ -12,7 +12,8 @@
 const { crossCheckResults } = require('./floorplan-parser');
 const { detectMirror } = require('./floorplan-ambiguity');
 
-const DEFAULT_TIMEOUT_MS = 60000;
+const DEFAULT_TIMEOUT_MS = 90000;
+const DEFAULT_SECONDARY_TIMEOUT_MS = 30000;
 const DEFAULT_MODEL = 'deepseek-flash';
 const PRIMARY_HINT =
   '主识别：请仔细读取这张平面图，输出完整、坐标自洽的房间分区、外框与尺寸链 JSON。';
@@ -443,10 +444,14 @@ function recognizeFloorplan(options) {
 /**
  * 双模型交叉校验：同一端点、同一张图，用不同 temperature 与提示词调用两次，
  * 返回 { ok, primary, secondary, crossCheck, mirror }。
- * 第二次失败时降级为仅返回主识别结果；主识别失败时返回 fallback:'manual'。
+ * 默认单次识别（skipSecondary 默认 true）：大图请求耗时长，主/副识别并发会
+ * 争抢带宽与算力导致双双超时，因此默认只跑主识别；显式传 skipSecondary:false
+ * 时才在主识别成功后再串行执行独立复核，复核失败降级为仅返回主识别结果。
+ * 主识别失败时返回 fallback:'manual'。
  */
 function recognizeFloorplanDual(options) {
   const opts = options && typeof options === 'object' ? options : {};
+  const skipSecondary = opts.skipSecondary !== false;
   const primaryTemp =
     isFiniteNumber(opts.primaryTemperature)
       ? opts.primaryTemperature
@@ -456,72 +461,89 @@ function recognizeFloorplanDual(options) {
   const secondaryTemp = isFiniteNumber(opts.secondaryTemperature)
     ? opts.secondaryTemperature
     : 0.7;
-  const primaryPromise = recognizeFloorplan(
-    Object.assign({}, opts, {
+  function makePrimaryOptions() {
+    return Object.assign({}, opts, {
       temperature: primaryTemp,
       hint: typeof opts.primaryHint === 'string' && opts.primaryHint
         ? opts.primaryHint
         : PRIMARY_HINT,
-    })
-  );
-  const secondaryPromise = recognizeFloorplan(
-    Object.assign({}, opts, {
+    });
+  }
+  function makeSecondaryOptions() {
+    const baseTimeout = isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+    return Object.assign({}, opts, {
       temperature: secondaryTemp,
       hint: typeof opts.secondaryHint === 'string' && opts.secondaryHint
         ? opts.secondaryHint
         : SECONDARY_HINT,
-    })
-  );
-  return Promise.all([primaryPromise, secondaryPromise])
-    .then(function (results) {
-      const primaryResult = results[0];
-      const secondaryResult = results[1];
+      timeoutMs: Math.min(baseTimeout, DEFAULT_SECONDARY_TIMEOUT_MS),
+    });
+  }
+  return recognizeFloorplan(makePrimaryOptions())
+    .then(function (primaryResult) {
       if (!primaryResult || !primaryResult.ok) {
         return {
           ok: false,
           error: (primaryResult && primaryResult.error) || '主识别失败',
           fallback: 'manual',
           primary: null,
-          secondary:
-            secondaryResult && secondaryResult.ok ? secondaryResult.raw : null,
+          secondary: null,
           crossCheck: null,
           mirror: null,
           primaryResult: primaryResult || null,
-          secondaryResult: secondaryResult || null,
+          secondaryResult: null,
         };
       }
       const primary = primaryResult.raw;
-      if (!secondaryResult || !secondaryResult.ok) {
+      if (skipSecondary) {
         return {
           ok: true,
           primary: primary,
           secondary: null,
           crossCheck: null,
           mirror: null,
-          degraded: true,
-          secondaryError:
-            (secondaryResult && secondaryResult.error) || '独立复核失败',
+          skippedSecondary: true,
           primaryResult: primaryResult,
-          secondaryResult: secondaryResult || null,
+          secondaryResult: null,
         };
       }
-      const secondary = secondaryResult.raw;
-      const crossCheck = crossCheckResults(primary, secondary);
-      let mirror = { mirror: null, confidence: 0 };
-      try {
-        mirror = detectMirror(primary, secondary);
-      } catch (e) {
-        mirror = { mirror: null, confidence: 0 };
-      }
-      return {
-        ok: true,
-        primary: primary,
-        secondary: secondary,
-        crossCheck: crossCheck,
-        mirror: mirror,
-        primaryResult: primaryResult,
-        secondaryResult: secondaryResult,
-      };
+      return recognizeFloorplan(makeSecondaryOptions()).then(
+        function (secondaryResult) {
+          if (!secondaryResult || !secondaryResult.ok) {
+            return {
+              ok: true,
+              primary: primary,
+              secondary: null,
+              crossCheck: null,
+              mirror: null,
+              degraded: true,
+              secondaryError:
+                (secondaryResult && secondaryResult.error) || '独立复核失败',
+              primaryResult: primaryResult,
+              secondaryResult: secondaryResult || null,
+            };
+          }
+          const secondary = secondaryResult.raw;
+          const crossCheck = crossCheckResults(primary, secondary);
+          let mirror = { mirror: null, confidence: 0 };
+          try {
+            mirror = detectMirror(primary, secondary);
+          } catch (e) {
+            mirror = { mirror: null, confidence: 0 };
+          }
+          return {
+            ok: true,
+            primary: primary,
+            secondary: secondary,
+            crossCheck: crossCheck,
+            mirror: mirror,
+            primaryResult: primaryResult,
+            secondaryResult: secondaryResult,
+          };
+        }
+      );
     })
     .catch(function (err) {
       return {
@@ -545,6 +567,7 @@ module.exports = {
   parseJsonContent,
   stripCodeFences,
   buildRequestBody,
+  DEFAULT_TIMEOUT_MS,
   PRIMARY_HINT,
   SECONDARY_HINT,
 };

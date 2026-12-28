@@ -202,7 +202,29 @@ Page({
     const self = this;
     function picked(path) {
       if (!path) return;
-      self.setData({ imagePath: path, recognizeError: '' });
+      function apply(finalPath) {
+        self.setData({ imagePath: finalPath || path, recognizeError: '' });
+      }
+      if (typeof wx.compressImage !== 'function') {
+        apply(path);
+        return;
+      }
+      try {
+        wx.compressImage({
+          src: path,
+          quality: 70,
+          compressedWidth: 1400,
+          compressedHeight: 1400,
+          success: function (res) {
+            apply(res && res.tempFilePath ? res.tempFilePath : path);
+          },
+          fail: function () {
+            apply(path);
+          },
+        });
+      } catch (e) {
+        apply(path);
+      }
     }
     if (typeof wx === 'undefined' || !wx) {
       this.showToast('当前环境不支持选择图片');
@@ -240,6 +262,19 @@ Page({
 
   onRecognize: function () {
     const self = this;
+    function failureMessage(errorText) {
+      const text = String(errorText || '');
+      if (/超时/.test(text)) {
+        return SERVICE_UNAVAILABLE_MESSAGE + '（识别耗时较长，请再试一次）';
+      }
+      if (/网络/.test(text)) {
+        return (
+          SERVICE_UNAVAILABLE_MESSAGE +
+          '（网络未连通，请确认已加入合法域名后重新进入小程序）'
+        );
+      }
+      return SERVICE_UNAVAILABLE_MESSAGE;
+    }
     if (!this.data.imagePath) {
       this.showToast('请先选择平面图图片');
       return;
@@ -250,13 +285,14 @@ Page({
       imagePath: this.data.imagePath,
       endpoint: getRecognizeEndpoint(),
       model: APP_CONFIG.recognizeModel,
-      timeoutMs: 60000,
+      timeoutMs: 90000,
+      skipSecondary: true,
     })
       .then(function (res) {
         if (!res || !res.ok || !res.primary) {
           self.setData({
             recognizing: false,
-            recognizeError: SERVICE_UNAVAILABLE_MESSAGE,
+            recognizeError: failureMessage(res && res.error),
           });
           self.showToast('识别失败，已降级为手动录入');
           return;
@@ -275,16 +311,16 @@ Page({
         self.updateDiffViews();
         self.refreshDerived();
         self.syncRoomsFromSpec();
-        if (!res.secondary) {
+        if (!res.secondary && !res.skippedSecondary) {
           self.showToast('第二模型复核失败，已降级为单模型结果');
         } else {
           self.showToast('识别完成，请核对并修正');
         }
       })
-      .catch(function () {
+      .catch(function (err) {
         self.setData({
           recognizing: false,
-          recognizeError: SERVICE_UNAVAILABLE_MESSAGE,
+          recognizeError: failureMessage(err && err.message),
         });
         self.showToast('识别失败，已降级为手动录入');
       });
