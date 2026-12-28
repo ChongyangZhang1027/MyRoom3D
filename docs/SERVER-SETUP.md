@@ -50,6 +50,14 @@ const APP_CONFIG = {
   「**识别服务暂不可用，可使用「载入示例户型」或手动录入继续**」。
 - 用户无需配置任何服务或输入密钥，可直接载入示例户型或手动录入，继续完成房间修正、几何校验、版本保存与「载入到主场景」。
 
+## 4.1 当前线上识别服务（已部署）
+
+- 服务地址已写入 `utils/app-config.js` 的 `recognizeEndpoint`：
+  `https://furniture-size-helper-79862.app.workbuddy.host/v1/chat/completions?sharecode=DWX3YEMRUJ`
+- 域名：`furniture-size-helper-79862.app.workbuddy.host`，需加入微信小程序后台「开发管理 → 开发设置 → 服务器域名 → request 合法域名」。
+- 密钥仅存在于服务端运行环境，小程序端与仓库均无密钥。
+- 服务域名带 `sharecode` 访问凭证，直接去掉该参数会返回 403。
+
 ## 5. 自检
 
 ```bash

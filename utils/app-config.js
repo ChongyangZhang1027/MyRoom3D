@@ -12,7 +12,8 @@
  * API Key 仅保存在服务端环境变量中，小程序端永远不接触密钥。
  */
 const APP_CONFIG = {
-  recognizeEndpoint: '',
+  // 平台统一提供的识别服务地址（仅服务地址，绝不含任何密钥）
+  recognizeEndpoint: 'https://furniture-size-helper-79862.app.workbuddy.host/v1/chat/completions?sharecode=DWX3YEMRUJ',
   recognizeModel: 'deepseek-flash',
 };
 
