@@ -77,7 +77,7 @@ Page({
     viewMode: 'iso',
     panelTab: 'furniture',
     floorplanName: DEMO.name,
-    appBuildTag: 'v3-huxing-demo',
+    appBuildTag: 'v5-2d-fixed',
     selectedId: null,
     selectedItem: null,
     hasIssues: false,
@@ -114,7 +114,7 @@ Page({
     // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
     if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
-      this.setData({ appBuildTag: 'v3-huxing-demo' });
+      this.setData({ appBuildTag: 'v5-2d-fixed' });
     } else {
       this.room = { width: 4.2, depth: 3.6, height: 2.8 };
       this.items = [];
@@ -141,7 +141,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: demo.name,
-      appBuildTag: 'v3-huxing-demo',
+      appBuildTag: 'v5-2d-fixed',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),

@@ -66,6 +66,7 @@ function createRenderer(canvas, ctx, width, height) {
   function sinA() { return Math.sin(r.yaw); }
   function sinP() { return Math.sin(r.pitch); }
   function cosP() { return Math.cos(r.pitch); }
+  function groundSign() { return r.mode === 'top' ? -1 : 1; }
 
   function groundDepth(x, y) {
     return x * sinA() + y * cosA();
@@ -82,20 +83,20 @@ function createRenderer(canvas, ctx, width, height) {
     const uCenter = groundU(W / 2, D / 2);
     const vCenter = groundDepth(W / 2, D / 2);
     r.originX = r.width / 2 + r.panX - uCenter * r.scale;
-    r.originY = r.height / 2 + r.panY - vCenter * r.scale * sinP() + (H / 2) * r.scale * cosP();
+    r.originY = r.height / 2 + r.panY - groundSign() * vCenter * r.scale * sinP() + (H / 2) * r.scale * cosP();
   }
 
   function project(x, y, z) {
     return {
       x: r.originX + groundU(x, y) * r.scale,
-      y: r.originY + groundDepth(x, y) * r.scale * sinP() - z * r.scale * cosP(),
+      y: r.originY + groundSign() * groundDepth(x, y) * r.scale * sinP() - z * r.scale * cosP(),
       depth: groundDepth(x, y) * cosP() + z * sinP(),
     };
   }
 
   function screenToWorld(sx, sy) {
     const u = (sx - r.originX) / r.scale;
-    const v = (sy - r.originY) / (r.scale * sinP());
+    const v = groundSign() * (sy - r.originY) / (r.scale * sinP());
     return {
       x: u * cosA() + v * sinA(),
       y: -u * sinA() + v * cosA(),
@@ -108,6 +109,7 @@ function createRenderer(canvas, ctx, width, height) {
     if (!keepPan) {
       r.panX = 0;
       r.panY = 0;
+      if (r.mode === 'top') r.yaw = 0;
     }
     const W = room.width;
     const D = room.depth;
@@ -149,12 +151,12 @@ function createRenderer(canvas, ctx, width, height) {
 
   function setMode(mode) {
     r.mode = mode;
+    if (mode === 'top') r.yaw = 0;
     fitToRoom(r.room, false);
   }
 
   function rotateView(deltaDeg) {
-    if (r.mode === 'top') return;
-    r.yaw += deltaDeg * Math.PI / 180;
+    r.yaw += groundSign() * deltaDeg * Math.PI / 180;
     updateOrigin();
   }
 

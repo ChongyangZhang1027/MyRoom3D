@@ -361,7 +361,7 @@ test('floorplan: 3D 轴测与 2D 平面两种视图渲染不抛错', () => {
   const topYaw = renderer.state.yaw;
   renderer.rotateView(15);
   assertClose(renderer.state.scale, topScaleAfterZoom, 1e-9);
-  assertClose(renderer.state.yaw, topYaw, 1e-9);
+  assertClose(renderer.state.yaw, topYaw - 15 * Math.PI / 180, 1e-9);
   renderer.render(scene);
   renderer.setMode('iso');
   renderer.rotateView(15);
@@ -406,7 +406,7 @@ test('floorplan: 2D 模式双指缩放后 rotateView 不重置 scale', () => {
   const yawAfterZoom = renderer.state.yaw;
   renderer.rotateView(45);
   assertClose(renderer.state.scale, zoomedScale, 1e-9);
-  assertClose(renderer.state.yaw, yawAfterZoom, 1e-9);
+  assertClose(renderer.state.yaw, yawAfterZoom - 45 * Math.PI / 180, 1e-9);
 
   renderer.render({
     room: fp.bounds,
@@ -466,6 +466,64 @@ test('floorplan: project/screenToWorld 在 3D 与 2D 视图下往返精确', () 
   const worldOrigin = renderer.screenToWorld(screenOrigin.x, screenOrigin.y);
   assertClose(worldOrigin.x, 0);
   assertClose(worldOrigin.y, 0);
+});
+
+test('floorplan: 2D 平面不再上下镜像且旋转后仍精确往返', () => {
+  const { createRenderer } = require('../utils/renderer');
+  const fp = floorplan.getDemoFloorplan();
+  const mock = createMockContext();
+  const renderer = createRenderer({ width: 0, height: 0 }, mock.ctx, 375, 667);
+  renderer.setViewport(375, 667, 2);
+  renderer.fitToRoom(fp.bounds, false);
+  renderer.setMode('top');
+
+  // 2D 默认正北朝上（yaw 归零）
+  assert.equal(renderer.state.yaw, 0);
+
+  const p00 = renderer.project(0, 0, 0);
+  const pTop = renderer.project(0, 13.4, 0);
+  const pRight = renderer.project(9.8, 0, 0);
+  // 图纸顶部（Y=13.4）在屏幕上方，X 正方向在屏幕右侧
+  assert.ok(pTop.y < p00.y, 'Y 正向应朝屏幕上方，厨房/上卧室在上方');
+  assert.ok(pRight.x > p00.x, 'X 正向应朝屏幕右侧');
+
+  // 厨房中心投影应在活动室中心上方（屏幕 y 更小）
+  const kitchen = fp.rooms.find((room) => room.id === 'kitchen');
+  const activity = fp.rooms.find((room) => room.id === 'activity');
+  assert.ok(kitchen && activity);
+  const kitchenCenter = renderer.project(
+    kitchen.x + kitchen.width / 2,
+    kitchen.y + kitchen.depth / 2,
+    0
+  );
+  const activityCenter = renderer.project(
+    activity.x + activity.width / 2,
+    activity.y + activity.depth / 2,
+    0
+  );
+  assert.ok(
+    kitchenCenter.y < activityCenter.y,
+    '厨房中心应位于活动室中心上方（屏幕 y 更小）'
+  );
+
+  // 2D 下旋转 -90° 后 scale 不变，且 project/screenToWorld 仍精确往返
+  const scaleBeforeRotate = renderer.state.scale;
+  renderer.rotateView(-90);
+  assertClose(renderer.state.scale, scaleBeforeRotate, 1e-9);
+  assertClose(renderer.state.yaw, 90 * Math.PI / 180, 1e-9);
+  const points = [
+    [0, 0],
+    [9.8, 13.4],
+    [2.9, 5.6],
+    [6.6, 10.05],
+    [4.75, 7.4],
+  ];
+  for (const point of points) {
+    const projected = renderer.project(point[0], point[1], 0);
+    const world = renderer.screenToWorld(projected.x, projected.y);
+    assertClose(world.x, point[0], 1e-6);
+    assertClose(world.y, point[1], 1e-6);
+  }
 });
 
 test('floorplan: 首页载入户型 Demo 并可切回单房间', () => {
