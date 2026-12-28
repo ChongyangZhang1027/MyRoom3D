@@ -1,0 +1,548 @@
+'use strict';
+
+/**
+ * 平面图 VLM 识别接线（Phase 1 / P1-1 真实接线，小程序安全）
+ * -------------------------------------------------------------
+ * - 纯 CommonJS，不依赖任何 Node 内置模块（小程序编译器会扫描 utils/*.js）。
+ * - 不内置任何 endpoint / API Key；凭证只由调用方传入，并只放进请求头。
+ * - 支持小程序 wx.request，也支持测试注入 requestFn（wx.request 选项形状，
+ *   可回调 success/fail，也可返回 Promise / 直接返回响应对象）。
+ * - 任何失败都不抛错，统一返回 { ok:false, error, fallback:'manual' }。
+ */
+const { crossCheckResults } = require('./floorplan-parser');
+const { detectMirror } = require('./floorplan-ambiguity');
+
+const DEFAULT_TIMEOUT_MS = 60000;
+const DEFAULT_MODEL = 'default';
+const PRIMARY_HINT =
+  '主识别：请仔细读取这张平面图，输出完整、坐标自洽的房间分区、外框与尺寸链 JSON。';
+const SECONDARY_HINT =
+  '独立复核：请当成第一次看到这张图，独立重新读取房间边界与尺寸链，不要参考任何既有结果，只输出 JSON。';
+const SYSTEM_PROMPT =
+  '你是平面图结构化识别助手。只输出一个 JSON 对象，不要输出解释文字、Markdown 或代码块。' +
+  '坐标原点在平面图左下角，x 向右、y 向上，单位米，所有数值保留 2 位小数。' +
+  'JSON 契约：{"confidence":0~1,"bounds":{"width":数字,"depth":数字,"height":数字},' +
+  '"rooms":[{"id":"字符串","name":"中文房间名","x":数字,"y":数字,"width":数字,"depth":数字}],' +
+  '"dimensionChain":{"x":[分段米数],"y":[分段米数]}}。' +
+  '看不清的尺寸请降低 confidence，不要臆造。';
+
+function failure(error, extra) {
+  const out = { ok: false, error: error || '识别失败', fallback: 'manual' };
+  if (extra && typeof extra === 'object') {
+    Object.keys(extra).forEach(function (key) {
+      out[key] = extra[key];
+    });
+  }
+  return out;
+}
+
+function getWx() {
+  if (typeof wx !== 'undefined' && wx) return wx;
+  return null;
+}
+
+function mimeFromPath(path) {
+  const text = String(path || '').toLowerCase();
+  if (/\.png(\?|$)/.test(text)) return 'image/png';
+  if (/\.webp(\?|$)/.test(text)) return 'image/webp';
+  if (/\.gif(\?|$)/.test(text)) return 'image/gif';
+  if (/\.bmp(\?|$)/.test(text)) return 'image/bmp';
+  return 'image/jpeg';
+}
+
+function sanitizeError(message, apiKey) {
+  let text = String(message === undefined || message === null ? '识别失败' : message);
+  if (apiKey) {
+    text = text.split(String(apiKey)).join('***');
+  }
+  return text;
+}
+
+function readImageAsDataUrl(imagePath) {
+  return new Promise(function (resolve, reject) {
+    if (!imagePath) {
+      reject(new Error('缺少平面图图片路径'));
+      return;
+    }
+    const pathText = String(imagePath);
+    if (pathText.indexOf('data:image/') === 0) {
+      resolve(pathText);
+      return;
+    }
+    const runtime = getWx();
+    if (!runtime || typeof runtime.getFileSystemManager !== 'function') {
+      // Node 测试或未注入文件系统时，退回把 imagePath 作为图片引用传给 requestFn
+      resolve(null);
+      return;
+    }
+    let fsm;
+    try {
+      fsm = runtime.getFileSystemManager();
+    } catch (e) {
+      reject(new Error('无法获取小程序文件系统'));
+      return;
+    }
+    if (!fsm || typeof fsm.readFile !== 'function') {
+      resolve(null);
+      return;
+    }
+    try {
+      fsm.readFile({
+        filePath: pathText,
+        encoding: 'base64',
+        success: function (res) {
+          const base64 = res && res.data !== undefined && res.data !== null
+            ? String(res.data)
+            : '';
+          if (!base64) {
+            reject(new Error('读取平面图图片失败'));
+            return;
+          }
+          resolve('data:' + mimeFromPath(pathText) + ';base64,' + base64);
+        },
+        fail: function (err) {
+          const detail = err && err.errMsg ? '：' + err.errMsg : '';
+          reject(new Error('读取平面图图片失败' + detail));
+        },
+      });
+    } catch (e) {
+      reject(new Error('读取平面图图片失败'));
+    }
+  });
+}
+
+function buildRequestBody(imageUrl, opts, hint, temperature) {
+  const userText =
+    (hint || PRIMARY_HINT) +
+    '\n请按以下 JSON 结构返回：' +
+    '{"confidence":0~1,"bounds":{"width":米,"depth":米,"height":米},' +
+    '"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}],' +
+    '"dimensionChain":{"x":[],"y":[]}}。' +
+    '坐标原点在左下角，x 向右、y 向上，单位米，禁止输出解释文字。';
+  return {
+    model: opts.model || DEFAULT_MODEL,
+    temperature: typeof temperature === 'number' ? temperature : 0.1,
+    messages: [
+      { role: 'system', content: SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: userText },
+          { type: 'image_url', image_url: { url: imageUrl } },
+        ],
+      },
+    ],
+  };
+}
+
+function requestJson(body, opts) {
+  return new Promise(function (resolve, reject) {
+    let settled = false;
+    let timer = null;
+    const timeoutMs =
+      isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : DEFAULT_TIMEOUT_MS;
+    function finish(err, res) {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (err) reject(err);
+      else resolve(res);
+    }
+    timer = setTimeout(function () {
+      finish(new Error('识别请求超时'));
+    }, timeoutMs);
+
+    const header = { 'Content-Type': 'application/json' };
+    if (opts.apiKey) header.Authorization = 'Bearer ' + opts.apiKey;
+    const requestOptions = {
+      url: opts.endpoint,
+      method: 'POST',
+      timeout: timeoutMs,
+      header: header,
+      data: JSON.stringify(body),
+      success: function (res) {
+        finish(null, res);
+      },
+      fail: function (err) {
+        const detail = err && err.errMsg ? '：' + err.errMsg : '';
+        finish(new Error('网络请求失败' + detail));
+      },
+    };
+    try {
+      if (typeof opts.requestFn === 'function') {
+        const result = opts.requestFn(requestOptions);
+        if (result && typeof result.then === 'function') {
+          result.then(
+            function (res) {
+              finish(null, res);
+            },
+            function (err) {
+              finish(
+                err instanceof Error
+                  ? err
+                  : new Error(String(err && err.message ? err.message : err))
+              );
+            }
+          );
+        } else if (
+          result &&
+          typeof result === 'object' &&
+          (result.statusCode !== undefined ||
+            result.status !== undefined ||
+            result.data !== undefined)
+        ) {
+          finish(null, result);
+        }
+        // 否则视为回调式 requestFn，等待 success/fail 被调用
+      } else {
+        const runtime = getWx();
+        if (runtime && typeof runtime.request === 'function') {
+          runtime.request(requestOptions);
+        } else {
+          finish(new Error('当前环境不支持网络请求'));
+        }
+      }
+    } catch (e) {
+      finish(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
+}
+
+function isFiniteNumber(value) {
+  return typeof value === 'number' && isFinite(value);
+}
+
+function normalizeResponse(response) {
+  let data =
+    response && response.data !== undefined ? response.data : response;
+  if (typeof data === 'string') {
+    try {
+      data = JSON.parse(data);
+    } catch (e) {
+      // 保留原始字符串，交由内容提取与 JSON 解析处理
+    }
+  }
+  const statusCode =
+    response && response.statusCode !== undefined
+      ? response.statusCode
+      : response && response.status !== undefined
+        ? response.status
+        : undefined;
+  if (
+    statusCode !== undefined &&
+    (statusCode < 200 || statusCode >= 300)
+  ) {
+    let detail = '';
+    if (data && typeof data === 'object') {
+      if (typeof data.error === 'string') detail = data.error;
+      else if (data.error && typeof data.error.message === 'string') {
+        detail = data.error.message;
+      } else if (typeof data.message === 'string') {
+        detail = data.message;
+      }
+    } else if (typeof data === 'string') {
+      detail = data.slice(0, 200);
+    }
+    throw new Error(
+      '识别服务返回错误（HTTP ' + statusCode + '）' + (detail ? '：' + detail : '')
+    );
+  }
+  return data;
+}
+
+function contentToString(content) {
+  if (content === null || content === undefined) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map(function (part) {
+        if (typeof part === 'string') return part;
+        if (part && typeof part.text === 'string') return part.text;
+        if (part && typeof part.content === 'string') return part.content;
+        return '';
+      })
+      .join('');
+  }
+  if (typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text;
+    try {
+      return JSON.stringify(content);
+    } catch (e) {
+      return '';
+    }
+  }
+  return String(content);
+}
+
+function extractContent(data) {
+  if (data === null || data === undefined) return '';
+  if (typeof data === 'string') return data;
+  if (typeof data !== 'object') return String(data);
+  if (Array.isArray(data.choices) && data.choices.length > 0) {
+    const choice = data.choices[0];
+    if (choice && choice.message && choice.message.content !== undefined) {
+      return contentToString(choice.message.content);
+    }
+    if (choice && choice.text !== undefined) return String(choice.text);
+    if (choice && choice.delta && choice.delta.content !== undefined) {
+      return contentToString(choice.delta.content);
+    }
+  }
+  if (data.message && data.message.content !== undefined) {
+    return contentToString(data.message.content);
+  }
+  if (data.content !== undefined) return contentToString(data.content);
+  if (data.output_text !== undefined) return String(data.output_text);
+  if (Array.isArray(data.output)) {
+    const parts = [];
+    data.output.forEach(function (item) {
+      if (typeof item === 'string') {
+        parts.push(item);
+        return;
+      }
+      if (!item || typeof item !== 'object') return;
+      if (typeof item.text === 'string') {
+        parts.push(item.text);
+        return;
+      }
+      if (Array.isArray(item.content)) {
+        item.content.forEach(function (part) {
+          if (typeof part === 'string') parts.push(part);
+          else if (part && typeof part.text === 'string') parts.push(part.text);
+        });
+      }
+    });
+    if (parts.length > 0) return parts.join('');
+  }
+  if (data.result !== undefined) return contentToString(data.result);
+  if (data.response !== undefined) return contentToString(data.response);
+  return '';
+}
+
+function stripCodeFences(text) {
+  let out = String(text === undefined || text === null ? '' : text).trim();
+  out = out.replace(/^\uFEFF/, '');
+  const fenceMatch = out.match(/```(?:json|JSON)?\s*([\s\S]*?)```/);
+  if (fenceMatch && fenceMatch[1]) {
+    out = fenceMatch[1].trim();
+  }
+  out = out.replace(/^```(?:json|JSON)?\s*/i, '');
+  out = out.replace(/\s*```\s*$/, '');
+  return out.trim();
+}
+
+function parseJsonContent(content) {
+  if (content && typeof content === 'object' && !Array.isArray(content)) {
+    return content;
+  }
+  const text = stripCodeFences(content);
+  if (!text) throw new Error('模型未返回识别内容');
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch (e) {
+    // 继续尝试从首个 { 到末尾 } 截取
+  }
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    const candidate = text.slice(start, end + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch (e) {
+      // 落到统一错误
+    }
+  }
+  throw new Error('无法解析模型返回的 JSON');
+}
+
+function isDirectFloorplanObject(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (data.choices !== undefined || data.content !== undefined) return false;
+  return !!(Array.isArray(data.rooms) || data.room !== undefined);
+}
+
+/**
+ * 单次平面图识别。
+ * options: { imagePath, endpoint, apiKey, timeoutMs, model, temperature, hint,
+ *            requestFn, imageUrl }
+ * 成功返回 { ok:true, raw, data, content, model }；失败返回
+ * { ok:false, error, fallback:'manual' }（不抛错，不记录/打印 apiKey）。
+ */
+function recognizeFloorplan(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const endpoint = typeof opts.endpoint === 'string' ? opts.endpoint.trim() : '';
+  const apiKey = typeof opts.apiKey === 'string' ? opts.apiKey : '';
+  const imagePath = opts.imagePath;
+  if (!endpoint) {
+    return Promise.resolve(failure('未配置识别服务端点，已降级为手动录入'));
+  }
+  if (!imagePath) {
+    return Promise.resolve(failure('缺少平面图图片'));
+  }
+  const timeoutMs =
+    isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+  const temperature = isFiniteNumber(opts.temperature) ? opts.temperature : 0.1;
+  const hint = typeof opts.hint === 'string' && opts.hint ? opts.hint : PRIMARY_HINT;
+  return readImageAsDataUrl(imagePath)
+    .then(function (dataUrl) {
+      const imageUrl =
+        dataUrl ||
+        (typeof opts.imageUrl === 'string' && opts.imageUrl
+          ? opts.imageUrl
+          : String(imagePath));
+      const body = buildRequestBody(imageUrl, opts, hint, temperature);
+      return requestJson(body, {
+        endpoint: endpoint,
+        apiKey: apiKey,
+        timeoutMs: timeoutMs,
+        requestFn: opts.requestFn,
+      });
+    })
+    .then(function (response) {
+      const data = normalizeResponse(response);
+      let raw;
+      let content = '';
+      if (isDirectFloorplanObject(data)) {
+        raw = data;
+        content = JSON.stringify(data);
+      } else {
+        content = extractContent(data);
+        raw = parseJsonContent(content);
+      }
+      return {
+        ok: true,
+        raw: raw,
+        data: raw,
+        floorplan: raw,
+        result: raw,
+        content: content,
+        model: opts.model || DEFAULT_MODEL,
+      };
+    })
+    .catch(function (err) {
+      const message = err && err.message ? err.message : '识别失败';
+      return failure(sanitizeError(message, apiKey));
+    });
+}
+
+/**
+ * 双模型交叉校验：同一端点、同一张图，用不同 temperature 与提示词调用两次，
+ * 返回 { ok, primary, secondary, crossCheck, mirror }。
+ * 第二次失败时降级为仅返回主识别结果；主识别失败时返回 fallback:'manual'。
+ */
+function recognizeFloorplanDual(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const primaryTemp =
+    isFiniteNumber(opts.primaryTemperature)
+      ? opts.primaryTemperature
+      : isFiniteNumber(opts.temperature)
+        ? Math.min(opts.temperature, 0.2)
+        : 0.1;
+  const secondaryTemp = isFiniteNumber(opts.secondaryTemperature)
+    ? opts.secondaryTemperature
+    : 0.7;
+  const primaryPromise = recognizeFloorplan(
+    Object.assign({}, opts, {
+      temperature: primaryTemp,
+      hint: typeof opts.primaryHint === 'string' && opts.primaryHint
+        ? opts.primaryHint
+        : PRIMARY_HINT,
+    })
+  );
+  const secondaryPromise = recognizeFloorplan(
+    Object.assign({}, opts, {
+      temperature: secondaryTemp,
+      hint: typeof opts.secondaryHint === 'string' && opts.secondaryHint
+        ? opts.secondaryHint
+        : SECONDARY_HINT,
+    })
+  );
+  return Promise.all([primaryPromise, secondaryPromise])
+    .then(function (results) {
+      const primaryResult = results[0];
+      const secondaryResult = results[1];
+      if (!primaryResult || !primaryResult.ok) {
+        return {
+          ok: false,
+          error: (primaryResult && primaryResult.error) || '主识别失败',
+          fallback: 'manual',
+          primary: null,
+          secondary:
+            secondaryResult && secondaryResult.ok ? secondaryResult.raw : null,
+          crossCheck: null,
+          mirror: null,
+          primaryResult: primaryResult || null,
+          secondaryResult: secondaryResult || null,
+        };
+      }
+      const primary = primaryResult.raw;
+      if (!secondaryResult || !secondaryResult.ok) {
+        return {
+          ok: true,
+          primary: primary,
+          secondary: null,
+          crossCheck: null,
+          mirror: null,
+          degraded: true,
+          secondaryError:
+            (secondaryResult && secondaryResult.error) || '独立复核失败',
+          primaryResult: primaryResult,
+          secondaryResult: secondaryResult || null,
+        };
+      }
+      const secondary = secondaryResult.raw;
+      const crossCheck = crossCheckResults(primary, secondary);
+      let mirror = { mirror: null, confidence: 0 };
+      try {
+        mirror = detectMirror(primary, secondary);
+      } catch (e) {
+        mirror = { mirror: null, confidence: 0 };
+      }
+      return {
+        ok: true,
+        primary: primary,
+        secondary: secondary,
+        crossCheck: crossCheck,
+        mirror: mirror,
+        primaryResult: primaryResult,
+        secondaryResult: secondaryResult,
+      };
+    })
+    .catch(function (err) {
+      return {
+        ok: false,
+        error:
+          '双模型识别失败：' +
+          sanitizeError(err && err.message ? err.message : '未知错误', opts.apiKey),
+        fallback: 'manual',
+        primary: null,
+        secondary: null,
+        crossCheck: null,
+        mirror: null,
+      };
+    });
+}
+
+module.exports = {
+  recognizeFloorplan,
+  recognizeFloorplanDual,
+  extractContent,
+  parseJsonContent,
+  stripCodeFences,
+  buildRequestBody,
+  PRIMARY_HINT,
+  SECONDARY_HINT,
+};

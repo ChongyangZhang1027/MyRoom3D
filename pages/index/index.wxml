@@ -155,6 +155,10 @@
       <text class="action-icon">✓</text>
       <text>保存方案</text>
     </view>
+    <view class="action-btn" bindtap="onGoFloorplanEdit">
+      <text class="action-icon">✎</text>
+      <text>识别修正</text>
+    </view>
     <view class="action-btn" bindtap="onSharePlan">
       <text class="action-icon">↗</text>
       <text>分享</text>

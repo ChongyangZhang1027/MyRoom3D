@@ -1,0 +1,173 @@
+<view class="page">
+  <view class="hero">
+    <text class="hero-title">平面图识别与修正</text>
+    <text class="hero-sub">VLM 双模型识别 → 几何自洽校验 → 人工修正 → 保存版本并载入主场景。识别服务为可选的自备服务，小程序不内置任何密钥。</text>
+  </view>
+
+  <view class="card">
+    <view class="section-title">① 选择平面图图片</view>
+    <view wx:if="{{imagePath}}" class="image-preview-wrap">
+      <image class="image-preview" src="{{imagePath}}" mode="aspectFit" />
+      <view class="image-clear" bindtap="onClearImage">重新选择</view>
+    </view>
+    <view wx:else class="image-empty" bindtap="onChooseImage">
+      <text class="image-empty-icon">＋</text>
+      <text class="image-empty-text">点击选择平面图图片（相册 / 拍照）</text>
+    </view>
+    <view class="inline-actions">
+      <view class="ghost-btn" bindtap="onChooseImage">选择图片</view>
+      <button class="primary-btn flex-btn" loading="{{recognizing}}" disabled="{{recognizing}}" bindtap="onRecognize">{{recognizing ? '双模型识别中...' : '开始识别'}}</button>
+    </view>
+    <view wx:if="{{recognizeError}}" class="error-note">{{recognizeError}}</view>
+    <view class="api-note">未配置识别服务时仍可使用下方「手动录入 / 载入示例户型」，识别失败会自动降级为手动修正流程。</view>
+  </view>
+
+  <view class="card">
+    <view class="section-row" bindtap="onToggleSettings">
+      <view class="section-title no-margin">② 识别服务设置（可选 / 自备服务，不内置密钥）</view>
+      <text class="section-toggle">{{showSettings ? '收起' : '展开'}}</text>
+    </view>
+    <view wx:if="{{showSettings}}" class="settings-body">
+      <view class="form-field">
+        <text class="form-label">服务端点 Endpoint（OpenAI 兼容多模态接口）</text>
+        <input class="text-input" type="text" value="{{endpoint}}" bindinput="onEndpointInput" placeholder="例如 https://你的服务地址/v1/chat/completions" />
+      </view>
+      <view class="form-field">
+        <text class="form-label">API Key（仅保存在本机 Storage，不写入代码/日志）</text>
+        <input class="text-input" type="text" password="{{true}}" value="{{apiKey}}" bindinput="onApiKeyInput" placeholder="输入你自己的 API Key（可选留空）" />
+      </view>
+      <view class="inline-actions">
+        <view class="ghost-btn" bindtap="onSaveSettings">保存设置到本机</view>
+        <view class="ghost-btn danger-ghost" bindtap="onClearSettings">清空设置</view>
+      </view>
+      <view class="api-note">凭证只通过 wx.setStorageSync('floorplan_vlm_endpoint' / 'floorplan_vlm_api_key') 存储在本机，仅在发起识别请求时放入请求头，不内置、不上传、不打印。</view>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="section-row">
+      <view class="section-title no-margin">③ 分区预览与修正</view>
+      <text class="section-tip">点选房间，拖动右边/下边调整尺寸</text>
+    </view>
+    <view class="canvas-wrap">
+      <canvas type="2d" id="fpCanvas" class="fp-canvas" bindtouchstart="onCanvasTouchStart" catchtouchmove="onCanvasTouchMove" bindtouchend="onCanvasTouchEnd" bindtouchcancel="onCanvasTouchEnd"></canvas>
+    </view>
+    <view class="confidence-row">
+      <view class="confidence-main">
+        <text class="confidence-label">综合置信度</text>
+        <view class="confidence-bar"><view class="confidence-fill {{confidence >= 0.75 ? 'high' : confidence >= 0.5 ? 'mid' : 'low'}}" style="width: {{confidencePercent}}%"></view></view>
+        <text class="confidence-value">{{confidencePercent}}% · {{confidenceLabel}}</text>
+      </view>
+      <text class="ready-pill {{readyToLoad ? 'ok' : 'bad'}}">{{readyToLoad ? '可载入' : '待修正'}}</text>
+    </view>
+    <view class="summary-text">{{summary}}</view>
+    <view class="stats-row">
+      <text class="stat error">错误 {{stats.errors}}</text>
+      <text class="stat warning">警告 {{stats.warnings}}</text>
+      <text class="stat info">提示 {{stats.infos}}</text>
+      <text wx:if="{{stats.errors + stats.warnings > 0}}" class="stat-note">{{stats.errors + stats.warnings}} 项待处理</text>
+    </view>
+    <view class="chain-text">尺寸链：{{chainText}}</view>
+  </view>
+
+  <view wx:if="{{issues.length > 0}}" class="card">
+    <view class="section-title">④ 校验与歧义提示（{{issues.length}}）</view>
+    <view wx:for="{{issues}}" wx:key="key" class="issue-item {{item.severity}}">
+      <view class="issue-head">
+        <text class="issue-tag">{{item.severityText}}</text>
+        <text class="issue-code">{{item.code}}</text>
+        <text wx:if="{{item.roomId}}" class="issue-room">房间 {{item.roomId}}</text>
+      </view>
+      <text class="issue-msg">{{item.message}}</text>
+      <text wx:if="{{item.suggestion}}" class="issue-suggestion">建议：{{item.suggestion}}</text>
+    </view>
+  </view>
+
+  <view wx:if="{{diffs.length > 0}}" class="card">
+    <view class="section-title">⑤ 双模型差异高亮（{{diffs.length}}）</view>
+    <view wx:if="{{primaryConfidenceText || secondaryConfidenceText}}" class="diff-confidence">主识别置信度 {{primaryConfidenceText}} · 独立复核置信度 {{secondaryConfidenceText}}</view>
+    <view wx:for="{{diffs}}" wx:key="key" class="diff-item {{item.severity}}">
+      <view class="diff-head">
+        <text class="diff-field">{{item.field}}</text>
+        <text class="diff-level">{{item.severityText}}</text>
+      </view>
+      <view class="diff-values">
+        <text class="diff-primary">主：{{item.primaryText}}</text>
+        <text class="diff-secondary">复核：{{item.secondaryText}}</text>
+      </view>
+      <text class="diff-msg">{{item.message}}</text>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="section-title-row">
+      <text class="section-title">房间列表（{{rooms.length}}）</text>
+      <text class="section-tip">修改名称 / 坐标 / 宽深会实时重新校验</text>
+    </view>
+    <view wx:if="{{rooms.length === 0}}" class="empty-tip">暂无房间，请载入示例户型或手动添加房间。</view>
+    <view wx:for="{{rooms}}" wx:key="id" class="room-card {{selectedRoomId === item.id ? 'selected' : ''}} {{item.hasDiff ? 'has-diff' : ''}}" data-id="{{item.id}}" bindtap="onSelectRoom">
+      <view class="room-head">
+        <view class="room-swatch" style="background: {{item.color}}"></view>
+        <input class="room-name-input" type="text" value="{{item.name}}" data-id="{{item.id}}" data-field="name" bindinput="onRoomFieldInput" bindblur="onRoomFieldBlur" placeholder="房间名称" />
+        <text wx:if="{{item.hasDiff}}" class="diff-badge">差异</text>
+        <view class="room-del" data-id="{{item.id}}" catchtap="onDeleteRoom">删除</view>
+      </view>
+      <view class="room-fields">
+        <view class="room-field">
+          <text class="room-field-label">X(m)</text>
+          <input class="room-field-input" type="digit" value="{{item.x}}" data-id="{{item.id}}" data-field="x" bindinput="onRoomFieldInput" bindblur="onRoomFieldBlur" />
+        </view>
+        <view class="room-field">
+          <text class="room-field-label">Y(m)</text>
+          <input class="room-field-input" type="digit" value="{{item.y}}" data-id="{{item.id}}" data-field="y" bindinput="onRoomFieldInput" bindblur="onRoomFieldBlur" />
+        </view>
+        <view class="room-field">
+          <text class="room-field-label">宽(m)</text>
+          <input class="room-field-input" type="digit" value="{{item.width}}" data-id="{{item.id}}" data-field="width" bindinput="onRoomFieldInput" bindblur="onRoomFieldBlur" />
+        </view>
+        <view class="room-field">
+          <text class="room-field-label">深(m)</text>
+          <input class="room-field-input" type="digit" value="{{item.depth}}" data-id="{{item.id}}" data-field="depth" bindinput="onRoomFieldInput" bindblur="onRoomFieldBlur" />
+        </view>
+      </view>
+    </view>
+    <view class="room-actions">
+      <view class="ghost-btn" bindtap="onAddRoom">＋ 添加房间</view>
+      <view class="ghost-btn" bindtap="onLoadDemo">载入示例户型</view>
+      <view class="ghost-btn" bindtap="onManualInput">手动录入</view>
+      <view class="ghost-btn" bindtap="onRecomputeChain">重算尺寸链</view>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="section-title">版本保存与载入</view>
+    <view class="version-form">
+      <input class="text-input version-input" type="text" value="{{versionName}}" bindinput="onVersionNameInput" placeholder="版本名称（选填，默认按时间命名）" />
+      <view class="ghost-btn primary-ghost" bindtap="onSaveVersion">保存当前版本</view>
+    </view>
+    <view wx:if="{{versions.length === 0}}" class="empty-tip">还没有保存的平面图版本，修正完成后可先保存版本再载入主场景。</view>
+    <view wx:for="{{versions}}" wx:key="id" class="version-item {{item.isActive ? 'active' : ''}}">
+      <view class="version-main">
+        <view class="version-title-row">
+          <text class="version-name">{{item.name}}</text>
+          <text wx:if="{{item.isActive}}" class="version-tag active-tag">主场景使用中</text>
+          <text wx:if="{{item.isCurrent}}" class="version-tag">当前编辑</text>
+        </view>
+        <text class="version-time">{{item.timeText}}</text>
+        <text wx:if="{{item.summary}}" class="version-summary">{{item.summary}}</text>
+      </view>
+      <view class="version-actions">
+        <view class="small-btn" data-id="{{item.id}}" catchtap="onLoadVersion">载入</view>
+        <view class="small-btn danger" data-id="{{item.id}}" catchtap="onDeleteVersion">删除</view>
+      </view>
+    </view>
+  </view>
+
+  <view class="bottom-spacer"></view>
+  <view class="bottom-bar">
+    <view class="bottom-info">
+      <text class="bottom-status {{readyToLoad ? 'ok' : 'bad'}}">{{readyToLoad ? '校验通过，可载入主场景' : '存在错误，请先修正后再载入'}}</text>
+    </view>
+    <button class="primary-btn load-btn {{readyToLoad ? '' : 'disabled'}}" disabled="{{!readyToLoad}}" bindtap="onLoadToMain">载入到主场景</button>
+  </view>
+</view>

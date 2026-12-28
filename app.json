@@ -1,7 +1,8 @@
 {
   "pages": [
     "pages/index/index",
-    "pages/plans/plans"
+    "pages/plans/plans",
+    "pages/floorplan-edit/index"
   ],
   "window": {
     "navigationBarTitleText": "家具尺寸助手",

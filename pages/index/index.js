@@ -6,6 +6,7 @@ const { createRenderer } = require('../../utils/renderer');
 const { loadModel, createFallbackMesh } = require('../../utils/glb-loader');
 const planStore = require('../../utils/plan-store');
 const { isPlacementValid, resolvePlacement, findFreeSpot } = require('../../utils/placement-guard');
+const { toFloorplan } = require('../../utils/scene-spec');
 
 const DEMO = getDemoFloorplan();
 
@@ -109,12 +110,15 @@ Page({
     if (options && options.planId) {
       const res = planStore.getPlan(options.planId);
       if (res.data) {
+        this._skipActiveFloorplanOnce = true;
         this.applyPlanData(res.data);
         return;
       }
     }
     // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
-    if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
+    if (this.applyActiveFloorplan()) {
+      this.setData({ appBuildTag: 'v7-panel-rotate' });
+    } else if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
       this.setData({ appBuildTag: 'v7-panel-rotate' });
     } else {
@@ -128,6 +132,99 @@ Page({
         appBuildTag: '',
       });
     }
+  },
+
+  onShow: function () {
+    if (this._skipActiveFloorplanOnce) {
+      this._skipActiveFloorplanOnce = false;
+      return;
+    }
+    if (this.applyActiveFloorplan()) return;
+    if (this.floorplan || this.room) return;
+    if (
+      typeof wx !== 'undefined' &&
+      wx &&
+      (typeof wx.getSystemInfoSync === 'function' ||
+        typeof wx.getWindowInfo === 'function')
+    ) {
+      this.loadDemoFloorplan();
+      this.setData({ appBuildTag: 'v7-panel-rotate' });
+    }
+  },
+
+  applyActiveFloorplan: function () {
+    if (typeof wx === 'undefined' || !wx) return false;
+    const activeRes = planStore.getActiveFloorplanVersion();
+    const active = activeRes && activeRes.data ? activeRes.data : null;
+    if (!active || !active.id) return false;
+    const stamp = active.id + '@' + (active.updatedAt || active.createdAt || '');
+    if (
+      this._activeFloorplanStamp === stamp &&
+      this.floorplan &&
+      this.floorplan.id === active.id
+    ) {
+      return true;
+    }
+    const loaded = planStore.loadFloorplanVersion(active.id);
+    if (!loaded || loaded.error || !loaded.data || !loaded.data.spec) return false;
+    let fp;
+    try {
+      fp = toFloorplan(loaded.data.spec);
+    } catch (e) {
+      return false;
+    }
+    if (!fp || !fp.bounds || !Array.isArray(fp.rooms) || fp.rooms.length === 0) {
+      return false;
+    }
+    const bounds = {
+      width: Number(fp.bounds.width),
+      depth: Number(fp.bounds.depth),
+      height: Number(fp.bounds.height),
+    };
+    if (
+      !(Number.isFinite(bounds.width) && bounds.width > 0) ||
+      !(Number.isFinite(bounds.depth) && bounds.depth > 0)
+    ) {
+      return false;
+    }
+    if (!(Number.isFinite(bounds.height) && bounds.height > 0)) {
+      bounds.height = 2.9;
+    }
+    fp.id = active.id;
+    fp.name = loaded.data.name || fp.name || '修正平面图';
+    // 过滤既有 demo 家具（或当前家具），保证不穿墙/不跨分区；无合法项则保持空列表
+    const sourceItems = this.floorplan
+      ? (this.items || [])
+      : (getDemoFloorplan().demoItems || []);
+    const candidates = sourceItems.map(function (item) {
+      return JSON.parse(JSON.stringify(item));
+    });
+    const validItems = candidates.filter(function (item) {
+      return isPlacementValid(item, [], bounds, fp, getItemDimensions);
+    });
+    this.floorplan = fp;
+    this.room = bounds;
+    this.items = validItems;
+    this.selectedId = null;
+    this._activeFloorplanStamp = stamp;
+    this.lastStatusSig = '';
+    this.setData({
+      floorplanName: loaded.data.name || fp.name || '修正平面图',
+      appBuildTag: 'v7-panel-rotate',
+      room: this.room,
+      roomInput: {
+        width: formatSize(this.room.width),
+        depth: formatSize(this.room.depth),
+        height: formatSize(this.room.height),
+      },
+      selectedId: null,
+      selectedItem: null,
+    });
+    if (this.renderer) {
+      this.renderer.fitToRoom(this.room, false);
+      this.redraw();
+    }
+    return true;
   },
 
   loadDemoFloorplan: function () {
@@ -824,6 +921,10 @@ Page({
 
   onGoPlans: function () {
     wx.navigateTo({ url: '/pages/plans/plans' });
+  },
+
+  onGoFloorplanEdit: function () {
+    wx.navigateTo({ url: '/pages/floorplan-edit/index' });
   },
 
   onSharePlan: function () {
