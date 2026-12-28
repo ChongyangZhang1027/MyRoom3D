@@ -1,0 +1,27 @@
+name: Upload WeChat MiniProgram
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install miniprogram-ci
+        run: npm install --no-save miniprogram-ci
+
+      - name: Upload experience version
+        env:
+          WEAPP_UPLOAD_KEY: ${{ secrets.WEAPP_UPLOAD_KEY }}
+        run: node scripts/upload-weapp.js

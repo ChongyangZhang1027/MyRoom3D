@@ -17,6 +17,14 @@
       {
         "type": "folder",
         "value": ".git"
+      },
+      {
+        "type": "folder",
+        "value": ".github"
+      },
+      {
+        "type": "folder",
+        "value": "scripts"
       }
     ],
     "include": []
