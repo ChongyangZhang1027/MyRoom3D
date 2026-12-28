@@ -3,7 +3,7 @@
     <view class="room-chip">
       <text class="room-chip-label">{{floorplanName ? floorplanName : '房间'}}</text>
       <text class="room-chip-value">{{room.width}} × {{room.depth}} × {{room.height}} m</text>
-      <view class="api-note">v5-2d-fixed · 9.8×13.4m 户型 Demo</view>
+      <view class="api-note">v6-no-penetration · 9.8×13.4m 户型 Demo</view>
     </view>
     <view class="view-switch">
       <view class="switch-item {{viewMode === 'iso' ? 'active' : ''}}" data-mode="iso" bindtap="onSwitchView">3D 轴测</view>
@@ -35,7 +35,7 @@
       <view class="tool-btn" bindtap="onResetView">◎</view>
     </view>
 
-    <view class="canvas-hint">{{viewMode === 'iso' ? '拖动家具调整位置 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具调整位置'}}</view>
+    <view class="canvas-hint">{{viewMode === 'iso' ? '拖动家具自动避让墙与家具 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具自动避让墙与家具'}}</view>
   </view>
 
   <view class="selected-bar">

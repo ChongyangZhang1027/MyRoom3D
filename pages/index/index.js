@@ -5,6 +5,7 @@ const { getDemoFloorplan, checkFloorplanPlacement } = require('../../utils/floor
 const { createRenderer } = require('../../utils/renderer');
 const { loadModel, createFallbackMesh } = require('../../utils/glb-loader');
 const planStore = require('../../utils/plan-store');
+const { isPlacementValid, resolvePlacement, findFreeSpot } = require('../../utils/placement-guard');
 
 const DEMO = getDemoFloorplan();
 
@@ -77,7 +78,7 @@ Page({
     viewMode: 'iso',
     panelTab: 'furniture',
     floorplanName: DEMO.name,
-    appBuildTag: 'v5-2d-fixed',
+    appBuildTag: 'v6-no-penetration',
     selectedId: null,
     selectedItem: null,
     hasIssues: false,
@@ -114,7 +115,7 @@ Page({
     // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
     if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
-      this.setData({ appBuildTag: 'v5-2d-fixed' });
+      this.setData({ appBuildTag: 'v6-no-penetration' });
     } else {
       this.room = { width: 4.2, depth: 3.6, height: 2.8 };
       this.items = [];
@@ -141,7 +142,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: demo.name,
-      appBuildTag: 'v5-2d-fixed',
+      appBuildTag: 'v6-no-penetration',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -247,6 +248,22 @@ Page({
       height: Number(plan.room.height),
     };
     this.items = (plan.items || []).map(function (it) { return Object.assign({}, it); });
+    for (let i = 0; i < this.items.length; i++) {
+      const it = this.items[i];
+      const resolved = resolvePlacement(
+        it,
+        it.x,
+        it.y,
+        this.items,
+        this.room,
+        this.floorplan,
+        getItemDimensions
+      );
+      if (resolved) {
+        it.x = resolved.x;
+        it.y = resolved.y;
+      }
+    }
     this.selectedId = null;
     this.setData({
       floorplanName: '',
@@ -397,8 +414,21 @@ Page({
     if (!pos) return;
     if (this.dragItem) {
       const world = this.renderer.screenToWorld(pos.x, pos.y);
-      this.dragItem.x = Math.max(-1.5, Math.min(this.room.width + 1.5, world.x + this.dragOffset.x));
-      this.dragItem.y = Math.max(-1.5, Math.min(this.room.depth + 1.5, world.y + this.dragOffset.y));
+      const targetX = Math.max(-1.5, Math.min(this.room.width + 1.5, world.x + this.dragOffset.x));
+      const targetY = Math.max(-1.5, Math.min(this.room.depth + 1.5, world.y + this.dragOffset.y));
+      const resolved = resolvePlacement(
+        this.dragItem,
+        targetX,
+        targetY,
+        this.items,
+        this.room,
+        this.floorplan,
+        getItemDimensions
+      );
+      if (resolved) {
+        this.dragItem.x = resolved.x;
+        this.dragItem.y = resolved.y;
+      }
       this.redraw();
     } else if (this.panStart) {
       this.renderer.state.panX = this.panStart.panX + (pos.x - this.panStart.sx);
@@ -465,8 +495,8 @@ Page({
 
   onAddFurniture: function (e) {
     const self = this;
-    const modelId = e.currentTarget.dataset.model;
-    reconstructObject({ modelId: modelId }).then(function (res) {
+      const modelId = e.currentTarget.dataset.model;
+      reconstructObject({ modelId: modelId }).then(function (res) {
       if (res.error || !res.data) {
         wx.showToast({ title: res.error || '添加失败', icon: 'none' });
         return;
@@ -493,6 +523,21 @@ Page({
         y: y,
         rotation: 0,
       };
+      const preferred = { x: x, y: y };
+      const spot = findFreeSpot(
+        item,
+        self.items,
+        self.room,
+        self.floorplan,
+        getItemDimensions,
+        preferred
+      );
+      if (!spot) {
+        wx.showToast({ title: '空间不足，请先挪开或删除家具', icon: 'none' });
+        return;
+      }
+      item.x = spot.x;
+      item.y = spot.y;
       self.items.push(item);
       self.selectedId = item.id;
       self.lastStatusSig = '';
@@ -515,14 +560,25 @@ Page({
     const item = this.findSelected();
     if (!item) return;
     const delta = Number(e.currentTarget.dataset.delta) || 0;
+    const prevRotation = item.rotation;
     item.rotation = (item.rotation + delta + 360) % 360;
+    if (!isPlacementValid(item, this.items, this.room, this.floorplan, getItemDimensions)) {
+      item.rotation = prevRotation;
+      if (typeof wx !== 'undefined' && wx.showToast) {
+        wx.showToast({ title: '旋转会穿墙或与其它家具重叠', icon: 'none' });
+      }
+    }
     this.redraw();
   },
 
   onAngleChanging: function (e) {
     const item = this.findSelected();
     if (!item) return;
+    const prevRotation = item.rotation;
     item.rotation = Number(e.detail.value) || 0;
+    if (!isPlacementValid(item, this.items, this.room, this.floorplan, getItemDimensions)) {
+      item.rotation = prevRotation;
+    }
     this.redraw();
   },
 
@@ -534,6 +590,20 @@ Page({
       x: item.x + 0.45,
       y: item.y + 0.35,
     });
+    const spot = findFreeSpot(
+      copy,
+      this.items,
+      this.room,
+      this.floorplan,
+      getItemDimensions,
+      { x: item.x + 0.45, y: item.y + 0.35 }
+    );
+    if (!spot) {
+      wx.showToast({ title: '附近没有空位可复制', icon: 'none' });
+      return;
+    }
+    copy.x = spot.x;
+    copy.y = spot.y;
     this.items.push(copy);
     this.selectedId = copy.id;
     this.redraw();
