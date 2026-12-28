@@ -26,9 +26,12 @@ function resolveVersion() {
 }
 
 async function main() {
-  const key = (process.env.WEAPP_UPLOAD_KEY || '').trim();
+  let key = (process.env.WEAPP_UPLOAD_KEY || '').trim();
+  if (!key && process.env.WEAPP_LOCAL_KEY_PATH) {
+    key = fs.readFileSync(process.env.WEAPP_LOCAL_KEY_PATH, 'utf8').trim();
+  }
   if (!key) {
-    console.error('缺少 WEAPP_UPLOAD_KEY，请在 GitHub 仓库 Settings > Secrets and variables > Actions 中添加');
+    console.error('缺少 WEAPP_UPLOAD_KEY 或 WEAPP_LOCAL_KEY_PATH');
     process.exit(1);
   }
 
