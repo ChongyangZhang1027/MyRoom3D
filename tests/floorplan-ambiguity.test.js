@@ -470,6 +470,24 @@ test('floorplan-recognizer: recognizeFloorplanDual 调用两次并输出交叉�
   assert.equal(failedDual.fallback, 'manual');
 });
 
+test('floorplan-recognizer: 默认模型为 deepseek-flash 且可被 opts.model 覆盖', async () => {
+  const defaultBody = recognizer.buildRequestBody(
+    'data:image/png;base64,AAAA',
+    {},
+    recognizer.PRIMARY_HINT,
+    0.1
+  );
+  assert.equal(defaultBody.model, 'deepseek-flash');
+
+  const overrideBody = recognizer.buildRequestBody(
+    'data:image/png;base64,AAAA',
+    { model: 'custom-vl' },
+    recognizer.PRIMARY_HINT,
+    0.1
+  );
+  assert.equal(overrideBody.model, 'custom-vl');
+});
+
 test('plan-store: 平面图版本保存、列表、载入、激活与删除', () => {
   const prevWx = global.wx;
   const mem = new Map();

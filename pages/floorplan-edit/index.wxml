@@ -25,9 +25,16 @@
   <view class="card">
     <view class="section-row" bindtap="onToggleSettings">
       <view class="section-title no-margin">② 识别服务设置（可选 / 自备服务，不内置密钥）</view>
-      <text class="section-toggle">{{showSettings ? '收起' : '展开'}}</text>
+      <text class="section-toggle">{{settingsExpanded ? '▾ 收起' : '▸ 展开'}}</text>
     </view>
-    <view wx:if="{{showSettings}}" class="settings-body">
+    <view wx:if="{{settingsExpanded}}" class="settings-body">
+      <view class="preset-row">
+        <view class="preset-btn" bindtap="onUseDeepSeekPreset">一键填入 DeepSeek 官方服务</view>
+      </view>
+      <view class="form-field">
+        <text class="form-label">模型（可选 / 自备服务，不内置密钥，默认 deepseek-flash）</text>
+        <input class="text-input model-input" type="text" value="{{model}}" bindinput="onModelInput" placeholder="deepseek-flash" />
+      </view>
       <view class="form-field">
         <text class="form-label">服务端点 Endpoint（OpenAI 兼容多模态接口）</text>
         <input class="text-input" type="text" value="{{endpoint}}" bindinput="onEndpointInput" placeholder="例如 https://你的服务地址/v1/chat/completions" />
@@ -40,7 +47,7 @@
         <view class="ghost-btn" bindtap="onSaveSettings">保存设置到本机</view>
         <view class="ghost-btn danger-ghost" bindtap="onClearSettings">清空设置</view>
       </view>
-      <view class="api-note">凭证只通过 wx.setStorageSync('floorplan_vlm_endpoint' / 'floorplan_vlm_api_key') 存储在本机，仅在发起识别请求时放入请求头，不内置、不上传、不打印。</view>
+      <view class="api-note">凭证只通过 wx.setStorageSync('floorplan_vlm_endpoint' / 'floorplan_vlm_api_key' / 'floorplan_vlm_model') 存储在本机，仅在发起识别请求时放入请求头，不内置、不上传、不打印。</view>
     </view>
   </view>
 

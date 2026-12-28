@@ -13,7 +13,7 @@ const { crossCheckResults } = require('./floorplan-parser');
 const { detectMirror } = require('./floorplan-ambiguity');
 
 const DEFAULT_TIMEOUT_MS = 60000;
-const DEFAULT_MODEL = 'default';
+const DEFAULT_MODEL = 'deepseek-flash';
 const PRIMARY_HINT =
   '主识别：请仔细读取这张平面图，输出完整、坐标自洽的房间分区、外框与尺寸链 JSON。';
 const SECONDARY_HINT =

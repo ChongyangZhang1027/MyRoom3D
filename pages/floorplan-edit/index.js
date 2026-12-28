@@ -13,6 +13,8 @@ const planStore = require('../../utils/plan-store');
 
 const ENDPOINT_KEY = 'floorplan_vlm_endpoint';
 const API_KEY_KEY = 'floorplan_vlm_api_key';
+const MODEL_KEY = 'floorplan_vlm_model';
+const DEFAULT_MODEL = 'deepseek-flash';
 const DEMO_CHAIN = {
   x: [2.3, 0.65, 2.65, 3.3, 0.9],
   y: [5.6, 2.2, 2.25, 3.35],
@@ -134,7 +136,8 @@ Page({
   data: {
     endpoint: '',
     apiKey: '',
-    showSettings: false,
+    model: DEFAULT_MODEL,
+    settingsExpanded: false,
     imagePath: '',
     recognizing: false,
     recognizeError: '',
@@ -207,12 +210,18 @@ Page({
         typeof wx !== 'undefined' && wx ? wx.getStorageSync(ENDPOINT_KEY) : '';
       const apiKey =
         typeof wx !== 'undefined' && wx ? wx.getStorageSync(API_KEY_KEY) : '';
+      const model =
+        typeof wx !== 'undefined' && wx ? wx.getStorageSync(MODEL_KEY) : '';
       this.setData({
         endpoint: typeof endpoint === 'string' ? endpoint : '',
         apiKey: typeof apiKey === 'string' ? apiKey : '',
+        model:
+          typeof model === 'string' && model.trim()
+            ? model
+            : DEFAULT_MODEL,
       });
     } catch (e) {
-      this.setData({ endpoint: '', apiKey: '' });
+      this.setData({ endpoint: '', apiKey: '', model: DEFAULT_MODEL });
     }
   },
 
@@ -221,17 +230,32 @@ Page({
       if (typeof wx === 'undefined' || !wx) return;
       wx.setStorageSync(ENDPOINT_KEY, this.data.endpoint || '');
       wx.setStorageSync(API_KEY_KEY, this.data.apiKey || '');
+      wx.setStorageSync(MODEL_KEY, this.data.model || DEFAULT_MODEL);
     } catch (e) {
       // 本地存储失败时仅提示，不影响后续手动录入
     }
   },
 
   onToggleSettings: function () {
-    this.setData({ showSettings: !this.data.showSettings });
+    this.setData({ settingsExpanded: !this.data.settingsExpanded });
+  },
+
+  onUseDeepSeekPreset: function () {
+    this.setData({
+      endpoint: 'https://api.deepseek.com/chat/completions',
+      model: DEFAULT_MODEL,
+      settingsExpanded: true,
+    });
+    this.persistSettings();
+    this.showToast('已填好 DeepSeek 官方地址，请粘贴 API Key 后点开始识别');
   },
 
   onEndpointInput: function (e) {
     this.setData({ endpoint: e.detail.value || '' });
+  },
+
+  onModelInput: function (e) {
+    this.setData({ model: e.detail.value || '' });
   },
 
   onApiKeyInput: function (e) {
@@ -298,9 +322,11 @@ Page({
     const endpoint = String(this.data.endpoint || '').trim();
     if (!endpoint) {
       this.setData({
-        recognizeError: '未配置识别服务端点，可使用下方「手动录入 / 载入示例户型」继续',
+        settingsExpanded: true,
+        recognizeError:
+          '未配置识别服务端点：请展开「识别服务设置」，点「一键填入 DeepSeek 官方服务」并粘贴你的 API Key；或使用手动录入 / 载入示例户型',
       });
-      this.showToast('未配置识别服务，请使用手动录入或示例户型');
+      this.showToast('请先配置识别服务，已为你展开设置');
       return;
     }
     if (this.data.recognizing) return;
@@ -310,6 +336,7 @@ Page({
       imagePath: this.data.imagePath,
       endpoint: endpoint,
       apiKey: this.data.apiKey || '',
+      model: this.data.model || DEFAULT_MODEL,
       timeoutMs: 60000,
     })
       .then(function (res) {
