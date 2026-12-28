@@ -8,8 +8,11 @@
  * - buildAmbiguityReport(spec, validation, crossCheck): 汇总几何/双模型/镜像/置信度问题
  * - applyRoomEdit(spec, roomId, patch): 修改单个房间（不可变，返回新 SceneSpec）
  * - applyRoomResize(spec, roomId, edge, newValue): 拖动边界并联动相邻唯一房间
+ * - applyRoomResizeFree(spec, roomId, edge, newValue): 只调整单个房间边界（不联动、不夹取外框）
  *
- * 原则：绝不静默猜测；任何 error 都会让 readyToLoad=false，所有提示均为中文。
+ * 原则：不规则房型、重叠、近似矩形与尺寸链偏差只作警告提示，不拦截载入；
+ * 只有结构错误（无效外框/无房间/房间数据非法/墙段非法等）会让 readyToLoad=false。
+ * 所有提示均为中文。
  */
 const {
   normalizeRawFloorplan,
@@ -25,6 +28,7 @@ const AREA_DEFICIT_RATIO = 0.2;
 const MIRROR_TOLERANCE = 0.05;
 const LOW_CONFIDENCE_THRESHOLD = 0.6;
 const EDGE_MIN_SIZE = 0.01;
+const FREE_EDGE_MIN_SIZE = 0.05;
 
 function round2(value) {
   const n = Number(value);
@@ -264,6 +268,7 @@ const VALIDATION_ERROR_MAP = {
   INVALID_BOUNDS: ['外框尺寸无效（宽、深需为正数）', '请修正外框宽度与深度'],
   NO_ROOMS: ['缺少房间分区', '请添加至少一个房间，或重新识别平面图'],
   INVALID_ROOM: ['房间坐标或尺寸无效（宽深需大于 0）', '请检查并修正该房间的坐标与尺寸'],
+  DUPLICATE_ROOM_ID: ['房间 id 重复', '请为重复的房间设置唯一 id'],
   WALL_INVALID: ['墙段端点无效', '请重新生成墙段或核对墙体数据'],
   WALL_DEGENERATE: ['存在长度为 0 的退化墙段', '请删除或重绘该墙段'],
 };
@@ -351,27 +356,31 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
     );
   }
 
-  // 尺寸链不闭合 / 格式无效
-  geoErrors.forEach(function (entry) {
+  // 尺寸链不闭合 / 格式无效（仅提示，不拦截载入）
+  geoErrors.concat(geoWarnings).forEach(function (entry) {
     const parsed = parseValidationEntry(entry);
     if (parsed.code === 'CHAIN_CLOSURE') {
       issues.push(
         makeIssue(
           'CHAIN_MISMATCH',
-          'error',
-          '尺寸链不闭合：' + (parsed.detail || '各分段之和与外框边长不一致'),
+          'warning',
+          '尺寸链不闭合：' +
+            (parsed.detail || '各分段之和与外框边长不一致') +
+            '（尺寸链仅作参考，不规则房型/近似矩形允许存在偏差，不会拦截载入）',
           null,
-          '请修正尺寸链分段或外框边长，使两者总和一致（容差 1cm）'
+          '如影响对齐，请对照图纸总尺寸核对「外框尺寸」，必要时点「重算尺寸链」；不影响载入'
         )
       );
     } else if (parsed.code === 'INVALID_DIMENSION_CHAIN') {
       issues.push(
         makeIssue(
           'CHAIN_MISMATCH',
-          'error',
-          '尺寸链格式无效：' + (parsed.detail || '无法解析分段长度'),
+          'warning',
+          '尺寸链格式无效：' +
+            (parsed.detail || '无法解析分段长度') +
+            '（不影响房间分区与载入）',
           null,
-          '请按分段长度数组（如 [2.30, 0.65, ...]）重新填写尺寸链'
+          '如需校验尺寸链，可按分段长度数组（如 [2.30, 0.65, ...]）重新填写；也可直接载入后微调房间'
         )
       );
     }
@@ -388,16 +397,16 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
       issues.push(
         makeIssue(
           'AREA_GAP',
-          'error',
+          'warning',
           '房间总面积 ' +
             formatArea(totalRoomArea) +
             ' m²，超过外框面积 ' +
             formatArea(boundsArea) +
             ' m²（多出 ' +
             formatArea(diff) +
-            ' m²）',
+            ' m²）；不规则房型、重叠或近似矩形房间允许出现该差异，不会拦截载入',
           null,
-          '请检查是否有房间重复计算或超出外框，修正后确保总面积不超过外框'
+          '可对照图纸微调房间或外框尺寸；确认布局可用可直接载入'
         )
       );
     } else if (diff < -AREA_EPS) {
@@ -408,7 +417,7 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
         issues.push(
           makeIssue(
             'AREA_GAP',
-            'error',
+            'warning',
             '房间总面积 ' +
               formatArea(totalRoomArea) +
               ' m²，比外框面积 ' +
@@ -417,9 +426,9 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
               formatArea(deficit) +
               ' m²（缺口 ' +
               percent +
-              '%，超过 20% 容差）',
+              '%，超过 20% 容差）；不规则轮廓、井道或未分区空间允许存在，不会拦截载入',
             null,
-            '请补充缺失分区（如楼梯、井道、阳台）或核对房间与外框尺寸'
+            '可按图纸补充缺失分区（如楼梯、井道、阳台）或核对「外框尺寸」；确认可用可直接载入'
           )
         );
       } else {
@@ -435,9 +444,9 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
               formatArea(deficit) +
               ' m²（未分区/井道/退台占 ' +
               percent +
-              '%，在 20% 容差内）',
+              '%，在 20% 容差内）；不规则房型允许保留未分区空间',
             null,
-            '请确认凹口、井道或退台等未分区区域与原始图纸一致'
+            '请确认凹口、井道或退台等未分区区域与原始图纸一致；不影响载入'
           )
         );
       }
@@ -459,16 +468,16 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
         issues.push(
           makeIssue(
             'ROOM_OVERLAP',
-            'error',
+            'warning',
             '房间 ' +
               roomLabel(a.room, a.index) +
               ' 与 ' +
               roomLabel(b.room, b.index) +
               ' 重叠约 ' +
               formatArea(overlapX * overlapY) +
-              ' m²',
+              ' m²；不规则房型/非完整矩形房间允许重叠，不会拦截载入',
             a.room.id || null,
-            '请调整其中一个房间的位置或尺寸，使相邻边界共边而不重叠'
+            '可直接载入；如需要精确面积，可点选房间拖动位置或拖动手柄微调尺寸'
           )
         );
       }
@@ -490,14 +499,14 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
         issues.push(
           makeIssue(
             'OUT_OF_BOUNDS',
-            'error',
+            'warning',
             '房间 ' +
               roomLabel(room, item.index) +
               ' 超出外框边界 ' +
               formatMeters(overflow) +
-              ' m',
+              ' m；近似矩形或外框尚未对齐图纸时常见，不会拦截载入',
             room.id || null,
-            '请将房间移回外框内，或相应调整房间/外框尺寸'
+            '请对照图纸核对「外框尺寸（对齐图纸）」，必要时拖动房间或调整外框；确认对齐后可载入'
           )
         );
       }
@@ -735,26 +744,26 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
   });
   confidence = round4(Math.max(0.05, Math.min(1, confidence)));
   const hasError = stats.errors > 0;
-  const readyToLoad = !hasError && geo.valid !== false;
+  const readyToLoad =
+    !hasError && geo.valid !== false && boundsValid && validRooms.length > 0;
   let summary;
   if (stats.errors > 0) {
     summary =
       '发现 ' +
       stats.errors +
-      ' 项错误、' +
-      stats.warnings +
-      ' 项警告，请先修正错误再载入主场景';
+      ' 项结构错误' +
+      (stats.warnings > 0 ? '、' + stats.warnings + ' 项提示' : '') +
+      '，请先修正结构错误再载入主场景';
   } else if (stats.warnings > 0) {
     summary =
-      '几何校验通过，但有 ' +
+      '可载入主场景；有 ' +
       stats.warnings +
-      ' 项待确认提示' +
-      (stats.infos > 0 ? '（另有 ' + stats.infos + ' 项说明）' : '') +
-      '，确认后可载入主场景';
+      ' 项提示（不规则房型、房间重叠、近似矩形或尺寸链偏差不拦截载入，可按需微调）' +
+      (stats.infos > 0 ? '（另有 ' + stats.infos + ' 项说明）' : '');
   } else if (stats.infos > 0) {
-    summary = '几何校验通过，有 ' + stats.infos + ' 项说明，可载入主场景';
+    summary = '可载入主场景，另有 ' + stats.infos + ' 项说明';
   } else {
-    summary = '几何校验通过，可以载入主场景';
+    summary = '校验通过，可以载入主场景';
   }
   return {
     issues: issues,
@@ -1044,10 +1053,78 @@ function applyRoomResize(spec, roomId, edge, newValue) {
   return base;
 }
 
+/**
+ * 自由拖动单个房间的某条边（世界坐标，米）：
+ * - edge: 'left' | 'right' | 'top' | 'bottom'，newValue 为该边的新坐标；
+ * - 直接修改该房间自身边界，不要求唯一相邻房间、不联动其他房间、不夹取外框，
+ *   因此可以自由形成重叠/不规则/越界布局（后续由警告提示，不拦截载入）；
+ * - 结果四舍五入到 2 位小数，最小宽深 0.05 m；
+ * - 不修改入参，成功时返回新的 SceneSpec 并重算派生墙段。
+ */
+function applyRoomResizeFree(spec, roomId, edge, newValue) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
+  if (!roomId) return null;
+  if (['left', 'right', 'top', 'bottom'].indexOf(edge) < 0) return null;
+  const n = Number(newValue);
+  if (!isFinite(n)) return null;
+  const value = round2(n);
+  const base = normalizeSceneSpec(spec);
+  let target = null;
+  for (let i = 0; i < base.rooms.length; i++) {
+    if (base.rooms[i] && base.rooms[i].id === roomId) {
+      target = base.rooms[i];
+      break;
+    }
+  }
+  if (!target) return null;
+  if (
+    !isFiniteNumber(target.x) ||
+    !isFiniteNumber(target.y) ||
+    !isFiniteNumber(target.width) ||
+    !isFiniteNumber(target.depth)
+  ) {
+    return null;
+  }
+  if (edge === 'right') {
+    const left = round2(target.x);
+    let width = round2(value - left);
+    if (width < FREE_EDGE_MIN_SIZE) width = FREE_EDGE_MIN_SIZE;
+    target.width = width;
+  } else if (edge === 'left') {
+    const right = round2(target.x + target.width);
+    let width = round2(right - value);
+    if (width < FREE_EDGE_MIN_SIZE) {
+      width = FREE_EDGE_MIN_SIZE;
+      target.x = round2(right - width);
+    } else {
+      target.x = value;
+    }
+    target.width = width;
+  } else if (edge === 'top') {
+    const bottom = round2(target.y);
+    let depth = round2(value - bottom);
+    if (depth < FREE_EDGE_MIN_SIZE) depth = FREE_EDGE_MIN_SIZE;
+    target.depth = depth;
+  } else if (edge === 'bottom') {
+    const top = round2(target.y + target.depth);
+    let depth = round2(top - value);
+    if (depth < FREE_EDGE_MIN_SIZE) {
+      depth = FREE_EDGE_MIN_SIZE;
+      target.y = round2(top - depth);
+    } else {
+      target.y = value;
+    }
+    target.depth = depth;
+  }
+  rebuildDerivedWalls(base);
+  return base;
+}
+
 module.exports = {
   detectMirror,
   buildAmbiguityReport,
   applyRoomEdit,
   applyRoomResize,
+  applyRoomResizeFree,
   rebuildDerivedWalls,
 };

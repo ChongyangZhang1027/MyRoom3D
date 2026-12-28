@@ -114,8 +114,10 @@ function normalizeRawRooms(rawRooms) {
         typeof room.id === 'string' && room.id
           ? room.id
           : 'room-' + (index + 1),
+      // 模型显式给出的空字符串（如不认识的电梯井/门廊）必须保留为空；
+      // 仅当 name 缺失或不是字符串时才回退为“房间 N”。
       name:
-        typeof room.name === 'string' && room.name
+        typeof room.name === 'string'
           ? room.name
           : '房间 ' + (index + 1),
       x: round2(x),
@@ -458,7 +460,7 @@ function validateGeometry(spec) {
       return;
     }
     if (room.id && seenIds[room.id]) {
-      warnings.push('DUPLICATE_ROOM_ID: 房间 id 重复 ' + room.id);
+      errors.push('DUPLICATE_ROOM_ID: 房间 id 重复 ' + room.id);
     }
     if (room.id) seenIds[room.id] = true;
     if (boundsValid) {
@@ -470,7 +472,7 @@ function validateGeometry(spec) {
         room.y + room.depth - bounds.depth
       );
       if (overflow > GEOM_EPS) {
-        errors.push(
+        warnings.push(
           'ROOM_OUT_OF_BOUNDS: 房间 ' +
             tag +
             ' 超出外框 ' +
@@ -493,7 +495,7 @@ function validateGeometry(spec) {
         Math.min(a.y + a.depth, b.y + b.depth) - Math.max(a.y, b.y);
       if (overlapX > OVERLAP_EPS && overlapY > OVERLAP_EPS) {
         metrics.overlapCount += 1;
-        errors.push(
+        warnings.push(
           'ROOM_OVERLAP: 房间 ' +
             (a.id || '#' + i) +
             ' 与 ' +
@@ -515,7 +517,7 @@ function validateGeometry(spec) {
     metrics.areaError = round4(Math.abs(totalRoomArea - boundsArea));
     const diff = totalRoomArea - boundsArea;
     if (diff > AREA_EPS) {
-      errors.push(
+      warnings.push(
         'AREA_MISMATCH: 房间总面积 ' +
           round4(totalRoomArea) +
           ' m² 超过外框面积 ' +
@@ -525,7 +527,7 @@ function validateGeometry(spec) {
     } else if (diff < -AREA_EPS) {
       const deficit = -diff;
       if (deficit > boundsArea * AREA_DEFICIT_RATIO + AREA_EPS) {
-        errors.push(
+        warnings.push(
           'AREA_MISMATCH: 房间总面积 ' +
             round4(totalRoomArea) +
             ' m² 与外框面积 ' +
@@ -567,7 +569,7 @@ function validateGeometry(spec) {
       chainAxisChecked += 1;
       const segments = parseChainEntry(entry, item.target);
       if (!segments || segments.length === 0) {
-        errors.push('INVALID_DIMENSION_CHAIN: ' + item.axis + ' 尺寸链格式无效');
+        warnings.push('INVALID_DIMENSION_CHAIN: ' + item.axis + ' 尺寸链格式无效');
         return;
       }
       const sum = round4(
@@ -579,7 +581,7 @@ function validateGeometry(spec) {
       const err = round4(Math.abs(sum - item.target));
       if (err > metrics.chainError) metrics.chainError = err;
       if (err > GEOM_EPS) {
-        errors.push(
+        warnings.push(
           'CHAIN_CLOSURE: ' +
             item.axis +
             ' 尺寸链之和 ' +

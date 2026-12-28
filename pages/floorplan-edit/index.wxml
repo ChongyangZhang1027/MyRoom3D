@@ -1,7 +1,7 @@
 <view class="page">
   <view class="hero">
     <text class="hero-title">平面图识别与修正</text>
-    <text class="hero-sub">上传平面图 → 自动识别 → 几何自洽校验 → 人工修正 → 保存版本并载入主场景。识别由服务端完成，无需任何配置。</text>
+    <text class="hero-sub">上传平面图 → 自动识别 → 几何自洽校验 → 人工修正 → 保存版本并载入主场景。支持不规则房型、房间重叠与留空名称；外框尺寸请尽量与图纸总尺寸一致，以便各区域与底图对齐。识别由服务端完成，无需任何配置。</text>
   </view>
 
   <view class="card">
@@ -25,10 +25,28 @@
   <view class="card">
     <view class="section-row">
       <view class="section-title no-margin">② 分区预览与修正</view>
-      <text class="section-tip">点选房间，拖动右边/下边调整尺寸</text>
+      <text class="section-tip">点选房间可拖动位置；拖动手柄调尺寸；双指缩放 / 空白处拖动画布</text>
     </view>
     <view class="canvas-wrap">
       <canvas type="2d" id="fpCanvas" class="fp-canvas" bindtouchstart="onCanvasTouchStart" catchtouchmove="onCanvasTouchMove" bindtouchend="onCanvasTouchEnd" bindtouchcancel="onCanvasTouchEnd"></canvas>
+      <view class="canvas-toolbar">
+        <text class="zoom-text">{{canvasZoomText}}</text>
+        <view class="toolbar-btn" catchtap="onZoomIn">＋</view>
+        <view class="toolbar-btn" catchtap="onZoomOut">－</view>
+        <view class="toolbar-btn wide" catchtap="onZoomReset">适应</view>
+        <view class="toolbar-btn wide {{showUnderlay ? 'active' : ''}}" catchtap="onToggleUnderlay">底图对齐</view>
+      </view>
+    </view>
+    <view class="bounds-row">
+      <text class="bounds-label">外框尺寸（对齐图纸）</text>
+      <view class="bounds-field">
+        <text class="bounds-field-label">总宽(m)</text>
+        <input class="bounds-input" type="digit" value="{{boundsWidth}}" data-field="width" bindinput="onBoundsInput" bindblur="onBoundsBlur" />
+      </view>
+      <view class="bounds-field">
+        <text class="bounds-field-label">总深(m)</text>
+        <input class="bounds-input" type="digit" value="{{boundsDepth}}" data-field="depth" bindinput="onBoundsInput" bindblur="onBoundsBlur" />
+      </view>
     </view>
     <view class="confidence-row">
       <view class="confidence-main">
@@ -80,13 +98,13 @@
   <view class="card">
     <view class="section-title-row">
       <text class="section-title">房间列表（{{rooms.length}}）</text>
-      <text class="section-tip">修改名称 / 坐标 / 宽深会实时重新校验</text>
+      <text class="section-tip">名称可留空；修改坐标 / 宽深会实时重新校验</text>
     </view>
     <view wx:if="{{rooms.length === 0}}" class="empty-tip">暂无房间，请载入示例户型或手动添加房间。</view>
     <view wx:for="{{rooms}}" wx:key="id" class="room-card {{selectedRoomId === item.id ? 'selected' : ''}} {{item.hasDiff ? 'has-diff' : ''}}" data-id="{{item.id}}" bindtap="onSelectRoom">
       <view class="room-head">
         <view class="room-swatch" style="background: {{item.color}}"></view>
-        <input class="room-name-input" type="text" value="{{item.name}}" data-id="{{item.id}}" data-field="name" bindinput="onRoomFieldInput" bindblur="onRoomFieldBlur" placeholder="房间名称" />
+        <input class="room-name-input" type="text" value="{{item.name}}" data-id="{{item.id}}" data-field="name" bindinput="onRoomFieldInput" bindblur="onRoomFieldBlur" placeholder="可留空" />
         <text wx:if="{{item.hasDiff}}" class="diff-badge">差异</text>
         <view class="room-del" data-id="{{item.id}}" catchtap="onDeleteRoom">删除</view>
       </view>
@@ -144,7 +162,7 @@
   <view class="bottom-spacer"></view>
   <view class="bottom-bar">
     <view class="bottom-info">
-      <text class="bottom-status {{readyToLoad ? 'ok' : 'bad'}}">{{readyToLoad ? '校验通过，可载入主场景' : '存在错误，请先修正后再载入'}}</text>
+      <text class="bottom-status {{readyToLoad ? 'ok' : 'bad'}}">{{readyToLoad ? '可载入主场景（可继续微调）' : '存在结构错误，请先修正后再载入'}}</text>
     </view>
     <button class="primary-btn load-btn {{readyToLoad ? '' : 'disabled'}}" disabled="{{!readyToLoad}}" bindtap="onLoadToMain">载入到主场景</button>
   </view>

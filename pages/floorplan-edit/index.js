@@ -5,7 +5,7 @@ const {
   detectMirror,
   buildAmbiguityReport,
   applyRoomEdit,
-  applyRoomResize,
+  applyRoomResizeFree,
   rebuildDerivedWalls,
 } = require('../../utils/floorplan-ambiguity');
 const { recognizeFloorplanDual } = require('../../utils/floorplan-recognizer');
@@ -154,6 +154,10 @@ Page({
     versionName: '',
     currentVersionName: '',
     canvasReady: false,
+    canvasZoomText: '100%',
+    showUnderlay: false,
+    boundsWidth: '',
+    boundsDepth: '',
   },
 
   onLoad: function () {
@@ -173,6 +177,15 @@ Page({
     this.dpr = 2;
     this.layout = null;
     this.resizeDrag = null;
+    this.roomDrag = null;
+    this.panDrag = null;
+    this.pinch = null;
+    this.canvasZoom = 1;
+    this.canvasPanX = 0;
+    this.canvasPanY = 0;
+    this.underlayImage = null;
+    this.underlayImageSrc = '';
+    this.underlayReady = false;
     this.refreshVersions();
     const activeRes = planStore.getActiveFloorplanVersion();
     if (activeRes && activeRes.data) {
@@ -203,7 +216,11 @@ Page({
     function picked(path) {
       if (!path) return;
       function apply(finalPath) {
+        self.underlayImage = null;
+        self.underlayImageSrc = '';
+        self.underlayReady = false;
         self.setData({ imagePath: finalPath || path, recognizeError: '' });
+        if (self.data.showUnderlay) self.loadUnderlayImage();
       }
       if (typeof wx.compressImage !== 'function') {
         apply(path);
@@ -257,6 +274,9 @@ Page({
   },
 
   onClearImage: function () {
+    this.underlayImage = null;
+    this.underlayImageSrc = '';
+    this.underlayReady = false;
     this.setData({ imagePath: '', recognizeError: '' });
   },
 
@@ -308,6 +328,8 @@ Page({
           selectedRoomId: null,
           currentVersionName: '',
         });
+        self.resetCanvasView();
+        self.syncBoundsFromSpec();
         self.updateDiffViews();
         self.refreshDerived();
         self.syncRoomsFromSpec();
@@ -340,6 +362,8 @@ Page({
       selectedRoomId: null,
       currentVersionName: '',
     });
+    this.resetCanvasView();
+    this.syncBoundsFromSpec();
     this.refreshDerived();
     this.syncRoomsFromSpec();
     this.drawCanvas();
@@ -362,6 +386,8 @@ Page({
       selectedRoomId: null,
       currentVersionName: '',
     });
+    this.resetCanvasView();
+    this.syncBoundsFromSpec();
     this.refreshDerived();
     this.syncRoomsFromSpec();
     this.drawCanvas();
@@ -390,6 +416,8 @@ Page({
       selectedRoomId: null,
       currentVersionName: this.currentVersionName,
     });
+    this.resetCanvasView();
+    this.syncBoundsFromSpec();
     this.refreshDerived();
     this.syncRoomsFromSpec();
     this.drawCanvas();
@@ -728,6 +756,49 @@ Page({
     this.syncRoomsFromSpec();
   },
 
+  syncBoundsFromSpec: function () {
+    const bounds = this.spec && this.spec.bounds;
+    if (!bounds) {
+      this.setData({ boundsWidth: '', boundsDepth: '' });
+      return;
+    }
+    this.setData({
+      boundsWidth: formatNum2(bounds.width),
+      boundsDepth: formatNum2(bounds.depth),
+    });
+  },
+
+  onBoundsInput: function (e) {
+    if (!this.spec) return;
+    const field = e && e.currentTarget && e.currentTarget.dataset
+      ? e.currentTarget.dataset.field
+      : '';
+    if (field !== 'width' && field !== 'depth') return;
+    const value = e && e.detail ? e.detail.value : '';
+    if (field === 'width') this.setData({ boundsWidth: value });
+    else this.setData({ boundsDepth: value });
+    const text = String(value === undefined || value === null ? '' : value).trim();
+    if (text === '') return;
+    const n = Number(text);
+    if (!isFinite(n) || !(n > 0)) return;
+    const rounded = round2(n);
+    if (!(rounded > 0)) return;
+    const prev = this.spec;
+    const bounds = Object.assign({}, prev.bounds || {});
+    bounds[field] = rounded;
+    const rooms = (Array.isArray(prev.rooms) ? prev.rooms : []).map(function (room) {
+      return room && typeof room === 'object' ? Object.assign({}, room) : room;
+    });
+    this.spec = Object.assign({}, prev, { bounds: bounds, rooms: rooms });
+    this.refreshDerived();
+    this.syncRoomsFromSpec();
+    this.drawCanvas();
+  },
+
+  onBoundsBlur: function () {
+    this.syncBoundsFromSpec();
+  },
+
   onAddRoom: function () {
     if (!this.spec) return;
     const bounds = this.spec.bounds;
@@ -945,7 +1016,7 @@ Page({
       });
   },
 
-  getLayout: function () {
+  getFitLayout: function () {
     const bounds = this.spec && this.spec.bounds;
     const width = this.canvasWidth;
     const height = this.canvasHeight;
@@ -976,6 +1047,143 @@ Page({
     };
   },
 
+  getLayout: function () {
+    const fit = this.getFitLayout();
+    if (!fit) return null;
+    const zoom = this.canvasZoom > 0 ? this.canvasZoom : 1;
+    const panX = isFinite(Number(this.canvasPanX)) ? Number(this.canvasPanX) : 0;
+    const panY = isFinite(Number(this.canvasPanY)) ? Number(this.canvasPanY) : 0;
+    const scale = fit.scale * zoom;
+    const offX = fit.offX + panX;
+    const offY = fit.offY + panY;
+    return {
+      scale: scale,
+      offX: offX,
+      offY: offY,
+      bounds: fit.bounds,
+      width: fit.width,
+      height: fit.height,
+      zoom: zoom,
+    };
+  },
+
+  resetCanvasView: function () {
+    this.canvasZoom = 1;
+    this.canvasPanX = 0;
+    this.canvasPanY = 0;
+    this.roomDrag = null;
+    this.resizeDrag = null;
+    this.panDrag = null;
+    this.pinch = null;
+    this.setData({
+      canvasZoomText: '100%',
+    });
+  },
+
+  setCanvasZoom: function (nextZoom, anchorCanvasX, anchorCanvasY) {
+    const prevZoom = this.canvasZoom > 0 ? this.canvasZoom : 1;
+    const clamped = Math.max(1, Math.min(8, Number(nextZoom) || 1));
+    const fit = this.getFitLayout();
+    const anchorX =
+      typeof anchorCanvasX === 'number' && isFinite(anchorCanvasX)
+        ? anchorCanvasX
+        : this.canvasWidth / 2;
+    const anchorY =
+      typeof anchorCanvasY === 'number' && isFinite(anchorCanvasY)
+        ? anchorCanvasY
+        : this.canvasHeight / 2;
+    if (fit) {
+      const curOffX = fit.offX + (Number(this.canvasPanX) || 0);
+      const curOffY = fit.offY + (Number(this.canvasPanY) || 0);
+      const ratio = clamped / prevZoom;
+      const nextOffX = anchorX - (anchorX - curOffX) * ratio;
+      const nextOffY = anchorY - (anchorY - curOffY) * ratio;
+      this.canvasZoom = clamped;
+      this.canvasPanX = nextOffX - fit.offX;
+      this.canvasPanY = nextOffY - fit.offY;
+    } else {
+      this.canvasZoom = clamped;
+      if (clamped <= 1) {
+        this.canvasPanX = 0;
+        this.canvasPanY = 0;
+      }
+    }
+    this.setData({
+      canvasZoomText: Math.round(this.canvasZoom * 100) + '%',
+    });
+    this.drawCanvas();
+  },
+
+  onZoomIn: function () {
+    this.setCanvasZoom((this.canvasZoom || 1) * 1.5);
+  },
+
+  onZoomOut: function () {
+    this.setCanvasZoom((this.canvasZoom || 1) / 1.5);
+  },
+
+  onZoomReset: function () {
+    this.canvasZoom = 1;
+    this.canvasPanX = 0;
+    this.canvasPanY = 0;
+    this.setData({ canvasZoomText: '100%' });
+    this.drawCanvas();
+  },
+
+  loadUnderlayImage: function () {
+    const path = this.data && this.data.imagePath;
+    if (!path) return;
+    if (
+      this.underlayImage &&
+      this.underlayImageSrc === path &&
+      this.underlayReady
+    ) {
+      return;
+    }
+    const self = this;
+    try {
+      let img = null;
+      if (this.canvas && typeof this.canvas.createImage === 'function') {
+        img = this.canvas.createImage();
+      } else if (
+        typeof wx !== 'undefined' &&
+        wx &&
+        typeof wx.createImage === 'function'
+      ) {
+        img = wx.createImage();
+      }
+      if (!img) return;
+      this.underlayImage = img;
+      this.underlayImageSrc = path;
+      this.underlayReady = false;
+      img.onload = function () {
+        self.underlayReady = true;
+        self.drawCanvas();
+      };
+      img.onerror = function () {
+        self.underlayReady = false;
+      };
+      img.src = path;
+    } catch (e) {
+      this.underlayImage = null;
+      this.underlayImageSrc = '';
+      this.underlayReady = false;
+    }
+  },
+
+  onToggleUnderlay: function () {
+    const next = !this.data.showUnderlay;
+    this.setData({ showUnderlay: next });
+    if (next) {
+      if (!this.data.imagePath) {
+        this.showToast('请先选择平面图图片作为底图');
+      } else {
+        this.loadUnderlayImage();
+      }
+    }
+    this.drawCanvas();
+  },
+
   worldToCanvas: function (layout, x, y) {
     return {
       x: layout.offX + x * layout.scale,
@@ -988,6 +1196,43 @@ Page({
       x: (x - layout.offX) / layout.scale,
       y: layout.bounds.depth - (y - layout.offY) / layout.scale,
     };
+  },
+
+  getResizeHandles: function (layout, room) {
+    if (!layout || !room) return [];
+    const midX = room.x + room.width / 2;
+    const midY = room.y + room.depth / 2;
+    return [
+      { edge: 'left', point: this.worldToCanvas(layout, room.x, midY) },
+      {
+        edge: 'right',
+        point: this.worldToCanvas(layout, room.x + room.width, midY),
+      },
+      {
+        edge: 'top',
+        point: this.worldToCanvas(layout, midX, room.y + room.depth),
+      },
+      { edge: 'bottom', point: this.worldToCanvas(layout, midX, room.y) },
+    ];
+  },
+
+  hitResizeHandle: function (layout, room, pos, threshold) {
+    if (!layout || !room || !pos) return null;
+    const maxDist = typeof threshold === 'number' ? threshold : 24;
+    const handles = this.getResizeHandles(layout, room);
+    let bestEdge = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < handles.length; i++) {
+      const p = handles[i].point;
+      const dx = pos.x - p.x;
+      const dy = pos.y - p.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= maxDist && dist < bestDist) {
+        bestDist = dist;
+        bestEdge = handles[i].edge;
+      }
+    }
+    return bestEdge;
   },
 
   drawCanvas: function () {
@@ -1022,6 +1267,31 @@ Page({
     }
     const bounds = layout.bounds;
     const topLeft = this.worldToCanvas(layout, 0, bounds.depth);
+    const underlayVisible = !!(
+      this.data.showUnderlay &&
+      this.underlayImage &&
+      this.underlayReady
+    );
+    if (underlayVisible) {
+      try {
+        ctx.save();
+        ctx.globalAlpha = 0.3;
+        ctx.drawImage(
+          this.underlayImage,
+          topLeft.x,
+          topLeft.y,
+          bounds.width * layout.scale,
+          bounds.depth * layout.scale
+        );
+        ctx.restore();
+      } catch (e) {
+        try {
+          ctx.restore();
+        } catch (e2) {
+          // 忽略恢复画布状态异常
+        }
+      }
+    }
     ctx.strokeStyle = '#cbd5e1';
     ctx.lineWidth = 1;
     ctx.strokeRect(
@@ -1058,20 +1328,37 @@ Page({
       if (!(wpx > 0) || !(hpx > 0)) continue;
       ctx.fillStyle =
         room.color || ROOM_COLORS[i % ROOM_COLORS.length] || '#e6f0fa';
-      ctx.fillRect(x1, y1, wpx, hpx);
+      if (underlayVisible) {
+        try {
+          ctx.save();
+          ctx.globalAlpha = 0.55;
+          ctx.fillRect(x1, y1, wpx, hpx);
+          ctx.restore();
+        } catch (e) {
+          try {
+            ctx.restore();
+          } catch (e2) {
+            // 忽略恢复画布状态异常
+          }
+        }
+      } else {
+        ctx.fillRect(x1, y1, wpx, hpx);
+      }
       const selected = room.id === selectedId;
       ctx.strokeStyle = selected ? '#2563eb' : '#64748b';
       ctx.lineWidth = selected ? 2.5 : 1;
       ctx.strokeRect(x1, y1, wpx, hpx);
       if (wpx > 26 && hpx > 16) {
-        ctx.fillStyle = '#1e293b';
+        const rawName = typeof room.name === 'string' ? room.name : '';
+        const unnamed = rawName.trim() === '';
+        const label = unnamed ? '（未命名）' : rawName;
+        ctx.fillStyle = unnamed ? '#94a3b8' : '#1e293b';
         ctx.font =
           (selected ? 'bold ' : '') +
           (wpx > 70 ? 12 : 10) +
           'px sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        const label = String(room.name || room.id || '');
         ctx.fillText(label, x1 + wpx / 2, y1 + hpx / 2 - (hpx > 36 ? 7 : 0));
         if (hpx > 36) {
           ctx.fillStyle = '#475569';
@@ -1084,19 +1371,16 @@ Page({
         }
       }
       if (selected) {
-        ctx.fillStyle = '#2563eb';
-        const rightMid = this.worldToCanvas(
-          layout,
-          room.x + room.width,
-          room.y + room.depth / 2
-        );
-        ctx.fillRect(rightMid.x - 5, rightMid.y - 5, 10, 10);
-        const bottomMid = this.worldToCanvas(
-          layout,
-          room.x + room.width / 2,
-          room.y
-        );
-        ctx.fillRect(bottomMid.x - 5, bottomMid.y - 5, 10, 10);
+        const handles = this.getResizeHandles(layout, room);
+        for (let h = 0; h < handles.length; h++) {
+          const p = handles[h].point;
+          const half = 9;
+          ctx.fillStyle = '#2563eb';
+          ctx.fillRect(p.x - half, p.y - half, 18, 18);
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(p.x - half + 1, p.y - half + 1, 16, 16);
+        }
       }
     }
   },
@@ -1122,14 +1406,111 @@ Page({
     return null;
   },
 
+  getTouchPoints: function (e) {
+    const list = e && e.touches && e.touches.length ? e.touches : null;
+    if (!list) return [];
+    const out = [];
+    const rect = this.canvasRect || { left: 0, top: 0 };
+    for (let i = 0; i < list.length; i++) {
+      const touch = list[i];
+      if (!touch) continue;
+      if (typeof touch.x === 'number' && typeof touch.y === 'number') {
+        out.push({ x: touch.x, y: touch.y });
+      } else if (typeof touch.clientX === 'number') {
+        out.push({
+          x: touch.clientX - (rect.left || 0),
+          y: touch.clientY - (rect.top || 0),
+        });
+      }
+    }
+    return out;
+  },
+
+  startPinchFromTouches: function (points) {
+    if (!points || points.length < 2) return false;
+    const layout = this.getLayout();
+    if (!layout) return false;
+    const p1 = points[0];
+    const p2 = points[1];
+    const dx = p1.x - p2.x;
+    const dy = p1.y - p2.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (!(dist > 0)) return false;
+    const midX = (p1.x + p2.x) / 2;
+    const midY = (p1.y + p2.y) / 2;
+    this.roomDrag = null;
+    this.resizeDrag = null;
+    this.panDrag = null;
+    this.pinch = {
+      startDist: dist,
+      startZoom: this.canvasZoom > 0 ? this.canvasZoom : 1,
+      startWorld: this.canvasToWorld(layout, midX, midY),
+    };
+    return true;
+  },
+
+  updatePinchFromTouches: function (points) {
+    if (!this.pinch || !points || points.length < 2) return false;
+    const fit = this.getFitLayout();
+    if (!fit || !(this.pinch.startDist > 0)) return false;
+    const p1 = points[0];
+    const p2 = points[1];
+    const dx = p1.x - p2.x;
+    const dy = p1.y - p2.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    let z = (this.pinch.startZoom || 1) * (dist / this.pinch.startDist);
+    z = Math.max(1, Math.min(8, z));
+    const midX = (p1.x + p2.x) / 2;
+    const midY = (p1.y + p2.y) / 2;
+    const scale = fit.scale * z;
+    const world = this.pinch.startWorld;
+    this.canvasZoom = z;
+    this.canvasPanX = midX - fit.offX - world.x * scale;
+    this.canvasPanY =
+      midY - fit.offY - (fit.bounds.depth - world.y) * scale;
+    this.setData({
+      canvasZoomText: Math.round(z * 100) + '%',
+    });
+    this.drawCanvas();
+    return true;
+  },
+
   onCanvasTouchStart: function (e) {
     if (!this.spec) return;
     const layout = this.getLayout();
     if (!layout) return;
+    if (e && e.touches && e.touches.length >= 2) {
+      this.startPinchFromTouches(this.getTouchPoints(e));
+      return;
+    }
+    this.pinch = null;
     const pos = this.getTouchPoint(e);
     if (!pos) return;
+    this.resizeDrag = null;
+    this.roomDrag = null;
+    this.panDrag = null;
+    const selectedId = this.data.selectedRoomId;
     const world = this.canvasToWorld(layout, pos.x, pos.y);
     const rooms = Array.isArray(this.spec.rooms) ? this.spec.rooms : [];
+
+    // 1) 选中的房间：先判断是否点中四条边的 18px 手柄（命中阈值 24px）
+    let selectedRoom = null;
+    for (let i = 0; i < rooms.length; i++) {
+      if (rooms[i] && rooms[i].id === selectedId) {
+        selectedRoom = rooms[i];
+        break;
+      }
+    }
+    if (selectedRoom) {
+      const edge = this.hitResizeHandle(layout, selectedRoom, pos, 24);
+      if (edge) {
+        this.resizeDrag = { roomId: selectedRoom.id, edge: edge };
+        this.drawCanvas();
+        return;
+      }
+    }
+
+    // 2) 点选房间（从上层到下层）
     let hit = null;
     for (let i = rooms.length - 1; i >= 0; i--) {
       const room = rooms[i];
@@ -1144,71 +1525,118 @@ Page({
         break;
       }
     }
-    this.resizeDrag = null;
     if (!hit) {
+      // 3) 空白区域：单指拖动平移画布
+      this.panDrag = {
+        startCanvasX: pos.x,
+        startCanvasY: pos.y,
+        origPanX: Number(this.canvasPanX) || 0,
+        origPanY: Number(this.canvasPanY) || 0,
+      };
       if (this.data.selectedRoomId !== null) {
         this.setData({ selectedRoomId: null });
         this.syncRoomsFromSpec();
-        this.drawCanvas();
       }
+      this.drawCanvas();
       return;
     }
-    if (this.data.selectedRoomId !== hit.id) {
+    if (selectedId !== hit.id) {
       this.setData({ selectedRoomId: hit.id });
       this.syncRoomsFromSpec();
+      this.drawCanvas();
+      return;
     }
-    const bounds = layout.bounds;
-    const rightX = layout.offX + (hit.x + hit.width) * layout.scale;
-    const leftX = layout.offX + hit.x * layout.scale;
-    const topY =
-      layout.offY + (bounds.depth - (hit.y + hit.depth)) * layout.scale;
-    const bottomY =
-      layout.offY + (bounds.depth - hit.y) * layout.scale;
-    const threshold = 16;
-    const nearRight =
-      Math.abs(pos.x - rightX) <= threshold &&
-      pos.y >= topY - threshold &&
-      pos.y <= bottomY + threshold;
-    const nearBottom =
-      Math.abs(pos.y - bottomY) <= threshold &&
-      pos.x >= leftX - threshold &&
-      pos.x <= rightX + threshold;
-    if (
-      nearRight &&
-      (!nearBottom ||
-        Math.abs(pos.x - rightX) <= Math.abs(pos.y - bottomY))
-    ) {
-      this.resizeDrag = { roomId: hit.id, edge: 'right' };
-    } else if (nearBottom) {
-      this.resizeDrag = { roomId: hit.id, edge: 'bottom' };
-    }
+
+    // 4) 已选中的房间内部（且未点中手柄）：开始拖动房间位置
+    this.roomDrag = {
+      roomId: hit.id,
+      startWorld: world,
+      origX: hit.x,
+      origY: hit.y,
+    };
     this.drawCanvas();
   },
 
   onCanvasTouchMove: function (e) {
-    if (!this.resizeDrag) return;
+    if (!this.spec) return;
+    const touchCount = e && e.touches ? e.touches.length : 0;
+    if (this.pinch) {
+      if (touchCount >= 2) {
+        const points = this.getTouchPoints(e);
+        if (this.updatePinchFromTouches(points)) return;
+      }
+      this.pinch = null;
+      if (touchCount < 2) return;
+    }
+    if (touchCount >= 2) {
+      if (this.startPinchFromTouches(this.getTouchPoints(e))) return;
+    }
     const layout = this.getLayout();
     if (!layout) return;
     const pos = this.getTouchPoint(e);
     if (!pos) return;
-    const world = this.canvasToWorld(layout, pos.x, pos.y);
-    const rawValue =
-      this.resizeDrag.edge === 'right' ? world.x : world.y;
-    const newValue = round2(rawValue);
-    const next = applyRoomResize(
-      this.spec,
-      this.resizeDrag.roomId,
-      this.resizeDrag.edge,
-      newValue
-    );
-    if (!next) return;
-    this.spec = next;
-    this.refreshDerived();
-    this.syncRoomsFromSpec();
-    this.drawCanvas();
+
+    if (this.panDrag) {
+      this.canvasPanX =
+        this.panDrag.origPanX + (pos.x - this.panDrag.startCanvasX);
+      this.canvasPanY =
+        this.panDrag.origPanY + (pos.y - this.panDrag.startCanvasY);
+      this.drawCanvas();
+      return;
+    }
+
+    if (this.roomDrag) {
+      const world = this.canvasToWorld(layout, pos.x, pos.y);
+      const nextX = round2(
+        this.roomDrag.origX + (world.x - this.roomDrag.startWorld.x)
+      );
+      const nextY = round2(
+        this.roomDrag.origY + (world.y - this.roomDrag.startWorld.y)
+      );
+      const roomId = this.roomDrag.roomId;
+      const prevSpec = this.spec;
+      const prevRooms = Array.isArray(prevSpec.rooms) ? prevSpec.rooms : [];
+      const nextRooms = prevRooms.map(function (room) {
+        if (!room || typeof room !== 'object') return room;
+        if (room.id !== roomId) return Object.assign({}, room);
+        return Object.assign({}, room, { x: nextX, y: nextY });
+      });
+      const nextSpec = Object.assign({}, prevSpec, {
+        bounds: Object.assign({}, prevSpec.bounds || {}),
+        rooms: nextRooms,
+      });
+      this.spec = applyRoomEdit(nextSpec, roomId, { x: nextX, y: nextY });
+      this.refreshDerived();
+      this.syncRoomsFromSpec();
+      this.drawCanvas();
+      return;
+    }
+
+    if (this.resizeDrag) {
+      const world = this.canvasToWorld(layout, pos.x, pos.y);
+      const edge = this.resizeDrag.edge;
+      const rawValue = edge === 'right' || edge === 'left' ? world.x : world.y;
+      const newValue = round2(rawValue);
+      const next = applyRoomResizeFree(
+        this.spec,
+        this.resizeDrag.roomId,
+        edge,
+        newValue
+      );
+      if (!next) return;
+      this.spec = next;
+      this.refreshDerived();
+      this.syncRoomsFromSpec();
+      this.drawCanvas();
+    }
   },
 
-  onCanvasTouchEnd: function () {
+  onCanvasTouchEnd: function (e) {
+    const remaining = e && e.touches ? e.touches.length : 0;
+    if (remaining >= 2) return;
+    this.pinch = null;
     this.resizeDrag = null;
+    this.roomDrag = null;
+    this.panDrag = null;
   },
 });

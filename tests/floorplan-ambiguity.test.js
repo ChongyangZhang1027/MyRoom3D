@@ -114,11 +114,16 @@ test('floorplan-ambiguity: buildAmbiguityReport 覆盖几何错误与 golden cas
     parser.validateGeometry(badChainSpec),
     null
   );
-  assert.ok(badChainReport.issues.some((item) => item.code === 'CHAIN_MISMATCH'));
-  assert.equal(badChainReport.readyToLoad, false);
-  assert.ok(badChainReport.stats.errors >= 1);
+  const chainIssue = badChainReport.issues.find(
+    (item) => item.code === 'CHAIN_MISMATCH'
+  );
+  assert.ok(chainIssue);
+  assert.equal(chainIssue.severity, 'warning');
+  assert.equal(badChainReport.readyToLoad, true);
+  assert.equal(badChainReport.stats.errors, 0);
+  assert.ok(badChainReport.stats.warnings >= 1);
 
-  // AREA_GAP（严重缺口）
+  // AREA_GAP（严重缺口）→ 仅警告，不拦截
   const areaRaw = {
     confidence: 0.9,
     bounds: { width: 10, depth: 10, height: 2.8 },
@@ -133,10 +138,11 @@ test('floorplan-ambiguity: buildAmbiguityReport 覆盖几何错误与 golden cas
   );
   const areaIssue = areaReport.issues.find((item) => item.code === 'AREA_GAP');
   assert.ok(areaIssue);
-  assert.equal(areaIssue.severity, 'error');
-  assert.equal(areaReport.readyToLoad, false);
+  assert.equal(areaIssue.severity, 'warning');
+  assert.equal(areaReport.readyToLoad, true);
+  assert.equal(areaReport.stats.errors, 0);
 
-  // ROOM_OVERLAP
+  // ROOM_OVERLAP → 仅警告，不拦截
   const overlapRaw = makeTwoRoomRaw();
   overlapRaw.rooms = [
     { id: 'a', name: 'A', x: 0, y: 0, width: 2.5, depth: 3 },
@@ -149,10 +155,15 @@ test('floorplan-ambiguity: buildAmbiguityReport 覆盖几何错误与 golden cas
     parser.validateGeometry(overlapSpec),
     null
   );
-  assert.ok(overlapReport.issues.some((item) => item.code === 'ROOM_OVERLAP'));
-  assert.equal(overlapReport.readyToLoad, false);
+  const overlapIssue = overlapReport.issues.find(
+    (item) => item.code === 'ROOM_OVERLAP'
+  );
+  assert.ok(overlapIssue);
+  assert.equal(overlapIssue.severity, 'warning');
+  assert.equal(overlapReport.readyToLoad, true);
+  assert.equal(overlapReport.stats.errors, 0);
 
-  // OUT_OF_BOUNDS
+  // OUT_OF_BOUNDS → 仅警告，不拦截
   const outRaw = makeTwoRoomRaw();
   outRaw.rooms = [{ id: 'a', name: '越界间', x: 3, y: 0, width: 2, depth: 3 }];
   outRaw.dimensionChain = { x: [2, 2], y: [3] };
@@ -162,10 +173,13 @@ test('floorplan-ambiguity: buildAmbiguityReport 覆盖几何错误与 golden cas
     parser.validateGeometry(outSpec),
     null
   );
-  assert.ok(outReport.issues.some((item) => item.code === 'OUT_OF_BOUNDS'));
-  assert.equal(outReport.readyToLoad, false);
+  const outIssue = outReport.issues.find((item) => item.code === 'OUT_OF_BOUNDS');
+  assert.ok(outIssue);
+  assert.equal(outIssue.severity, 'warning');
+  assert.equal(outReport.readyToLoad, true);
+  assert.equal(outReport.stats.errors, 0);
 
-  // 墙段退化等几何错误也进入报告
+  // 墙段退化等结构错误仍进入报告并阻塞载入
   const wallRaw = makeTwoRoomRaw();
   wallRaw.walls = [{ x1: 0, y1: 0, x2: 0, y2: 0, exterior: true }];
   const wallSpec = parser.normalizeRawFloorplan(wallRaw);
@@ -179,6 +193,7 @@ test('floorplan-ambiguity: buildAmbiguityReport 覆盖几何错误与 golden cas
       (item) => item.severity === 'error' && /墙段|退化/.test(item.message)
     )
   );
+  assert.equal(wallReport.readyToLoad, false);
 
   // golden 9.8x13.4 带尺寸链 + 双模型一致 → readyToLoad=true
   const goldenRaw = makeGoldenRaw();
@@ -269,6 +284,12 @@ test('floorplan-ambiguity: applyRoomEdit 不可变、2 位小数并重算墙段'
   assert.notStrictEqual(missing, base);
   assert.equal(JSON.stringify(base), snapshot);
   assert.deepEqual(missing.rooms, base.rooms);
+
+  // 空房间名（未知空间）允许保留为空字符串
+  const unnamed = ambiguity.applyRoomEdit(base, 'a', { name: '' });
+  assert.equal(unnamed.rooms[0].name, '');
+  const unnamedAgain = ambiguity.applyRoomEdit(unnamed, 'a', { x: 0.1 });
+  assert.equal(unnamedAgain.rooms[0].name, '');
 });
 
 test('floorplan-ambiguity: applyRoomResize 联动唯一相邻房间并保持外框不变', () => {
@@ -330,6 +351,57 @@ test('floorplan-ambiguity: applyRoomResize 联动唯一相邻房间并保持外�
   };
   const multiBase = parser.normalizeRawFloorplan(multiRaw);
   assert.equal(ambiguity.applyRoomResize(multiBase, 'a', 'right', 2.5), null);
+});
+
+test('floorplan-ambiguity: applyRoomResizeFree 可自由编辑单房间边界（允许重叠/越界，不联动、不夹取外框）', () => {
+  const base = parser.normalizeRawFloorplan(makeTwoRoomRaw());
+  const snapshot = JSON.stringify(base);
+
+  // 右边界超过外框并与相邻房间重叠：仅改 a，不联动 b，不夹取 bounds
+  const overlapOutside = ambiguity.applyRoomResizeFree(base, 'a', 'right', 5);
+  assert.ok(overlapOutside);
+  assert.equal(JSON.stringify(base), snapshot);
+  assert.equal(overlapOutside.bounds.width, 4);
+  assert.equal(overlapOutside.rooms[0].x, 0);
+  assert.equal(overlapOutside.rooms[0].width, 5);
+  assert.equal(overlapOutside.rooms[1].x, 2);
+  assert.equal(overlapOutside.rooms[1].width, 2);
+  const expectedWalls = floorplan.buildWallSegments({
+    rooms: overlapOutside.rooms,
+    bounds: overlapOutside.bounds,
+  });
+  assert.equal(overlapOutside.walls.length, expectedWalls.length);
+
+  // 左边界拖到负坐标（越界到外框左侧），直接生效
+  const leftOut = ambiguity.applyRoomResizeFree(base, 'a', 'left', -1);
+  assert.ok(leftOut);
+  assert.equal(leftOut.rooms[0].x, -1);
+  assert.equal(leftOut.rooms[0].width, 3);
+  assert.equal(leftOut.rooms[1].x, 2);
+
+  // 上边界越出外框深度，底边界同样支持
+  const topOut = ambiguity.applyRoomResizeFree(base, 'b', 'top', 4.5);
+  assert.ok(topOut);
+  assert.equal(topOut.rooms[1].depth, 4.5);
+  assert.equal(topOut.rooms[1].y, 0);
+  const bottomOut = ambiguity.applyRoomResizeFree(base, 'b', 'bottom', -0.5);
+  assert.ok(bottomOut);
+  assert.equal(bottomOut.rooms[1].y, -0.5);
+  assert.equal(bottomOut.rooms[1].depth, 3.5);
+
+  // 结果保留 2 位小数，且最小尺寸为 0.05m
+  const minSize = ambiguity.applyRoomResizeFree(base, 'a', 'right', -2);
+  assert.ok(minSize);
+  assert.equal(minSize.rooms[0].width, 0.05);
+  const rounded = ambiguity.applyRoomResizeFree(base, 'a', 'right', 1.237);
+  assert.ok(rounded);
+  assert.equal(rounded.rooms[0].width, 1.24);
+
+  // 非法输入返回 null
+  assert.equal(ambiguity.applyRoomResizeFree(base, 'missing', 'right', 2), null);
+  assert.equal(ambiguity.applyRoomResizeFree(base, 'a', 'middle', 2), null);
+  assert.equal(ambiguity.applyRoomResizeFree(base, 'a', 'right', 'abc'), null);
+  assert.equal(ambiguity.applyRoomResizeFree(null, 'a', 'right', 2), null);
 });
 
 test('floorplan-recognizer: 注入 requestFn 的失败降级、请求头与代码块 JSON 解析', async () => {

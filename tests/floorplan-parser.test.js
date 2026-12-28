@@ -139,56 +139,60 @@ test('floorplan-parser: validateGeometry 9.8x13.4 golden case 100% 通过', () =
 });
 
 test('floorplan-parser: 尺寸链不闭合、重叠、越界、面积偏差与退化墙', () => {
-  // 尺寸链不闭合：2+1=3 ≠ 4
+  // 尺寸链不闭合：2+1=3 ≠ 4 → 仅警告，不阻塞
   const badChainRaw = makeRaw();
   badChainRaw.dimensionChain = { x: [2, 1], y: [3] };
   const badChain = parser.validateGeometry(
     parser.normalizeRawFloorplan(badChainRaw)
   );
-  assert.equal(badChain.valid, false);
+  assert.equal(badChain.valid, true);
   assertClose(badChain.metrics.chainError, 1);
-  assert.ok(badChain.errors.some((e) => /CHAIN_CLOSURE/.test(e)));
+  assert.deepStrictEqual(badChain.errors, []);
+  assert.ok(badChain.warnings.some((w) => /CHAIN_CLOSURE/.test(w)));
 
-  // 分区重叠：A 0~2.5 与 B 2~4 重叠 0.5×3=1.5 m²
+  // 分区重叠：A 0~2.5 与 B 2~4 重叠 0.5×3=1.5 m² → 仅警告，允许不规则房型
   const overlapRaw = makeRaw();
   overlapRaw.rooms = [
     { id: 'a', name: 'A', x: 0, y: 0, width: 2.5, depth: 3 },
     { id: 'b', name: 'B', x: 2, y: 0, width: 2, depth: 3 },
   ];
   const overlap = parser.validateGeometry(parser.normalizeRawFloorplan(overlapRaw));
-  assert.equal(overlap.valid, false);
+  assert.equal(overlap.valid, true);
   assert.equal(overlap.metrics.overlapCount, 1);
-  assert.ok(overlap.errors.some((e) => /ROOM_OVERLAP/.test(e)));
+  assert.deepStrictEqual(overlap.errors, []);
+  assert.ok(overlap.warnings.some((w) => /ROOM_OVERLAP/.test(w)));
 
   // 相邻共边允许
   const touching = parser.validateGeometry(parser.normalizeRawFloorplan(makeRaw()));
   assert.equal(touching.valid, true);
   assert.equal(touching.metrics.overlapCount, 0);
 
-  // 房间越界
+  // 房间越界：仅警告
   const outRaw = makeRaw();
   outRaw.rooms = [
     { id: 'a', name: 'A', x: 3, y: 0, width: 2, depth: 3 },
   ];
   outRaw.dimensionChain = { x: [2], y: [3] };
   const outOfBounds = parser.validateGeometry(parser.normalizeRawFloorplan(outRaw));
-  assert.equal(outOfBounds.valid, false);
-  assert.ok(outOfBounds.errors.some((e) => /ROOM_OUT_OF_BOUNDS/.test(e)));
-  assert.ok(outOfBounds.errors.some((e) => /AREA_MISMATCH/.test(e)));
+  assert.equal(outOfBounds.valid, true);
+  assert.deepStrictEqual(outOfBounds.errors, []);
+  assert.ok(outOfBounds.warnings.some((w) => /ROOM_OUT_OF_BOUNDS/.test(w)));
+  assert.ok(outOfBounds.warnings.some((w) => /AREA_MISMATCH/.test(w)));
 
-  // 严重面积缺失：0.5×0.5 填 10×10 外框
+  // 严重面积缺失：5×5 填 10×10 外框 → 仅警告，metrics 仍准确
   const areaRaw = {
     bounds: { width: 10, depth: 10, height: 2.8 },
     rooms: [{ id: 'tiny', name: '小间', x: 0, y: 0, width: 5, depth: 5 }],
     dimensionChain: { x: [5, 5], y: [5, 5] },
   };
   const areaResult = parser.validateGeometry(parser.normalizeRawFloorplan(areaRaw));
-  assert.equal(areaResult.valid, false);
+  assert.equal(areaResult.valid, true);
   assertClose(areaResult.metrics.areaError, 75);
   assert.equal(areaResult.metrics.chainError, 0);
-  assert.ok(areaResult.errors.some((e) => /AREA_MISMATCH/.test(e)));
+  assert.deepStrictEqual(areaResult.errors, []);
+  assert.ok(areaResult.warnings.some((w) => /AREA_MISMATCH/.test(w)));
 
-  // 房间宽深非法
+  // 房间宽深非法仍为结构错误
   const invalidRoomRaw = {
     bounds: { width: 4, depth: 3, height: 2.8 },
     rooms: [{ id: 'bad', name: '坏房间', x: 0, y: 0, width: -1, depth: 3 }],
@@ -198,6 +202,25 @@ test('floorplan-parser: 尺寸链不闭合、重叠、越界、面积偏差与�
   );
   assert.equal(invalidRoom.valid, false);
   assert.ok(invalidRoom.errors.some((e) => /INVALID_ROOM/.test(e)));
+});
+
+test('floorplan-parser: 保留模型返回的空房间名，仅缺失/非字符串时回退为房间 N', () => {
+  const spec = parser.normalizeRawFloorplan({
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [
+      { id: 'shaft', name: '', x: 0, y: 0, width: 1, depth: 3 },
+      { id: 'missing', x: 1, y: 0, width: 1, depth: 3 },
+      { id: 'numeric', name: 123, x: 2, y: 0, width: 1, depth: 3 },
+      { id: 'named', name: '客厅', x: 3, y: 0, width: 1, depth: 3 },
+    ],
+    dimensionChain: { x: [4], y: [3] },
+  });
+  assert.equal(spec.rooms[0].name, '');
+  assert.equal(spec.rooms[1].name, '房间 2');
+  assert.equal(spec.rooms[2].name, '房间 3');
+  assert.equal(spec.rooms[3].name, '客厅');
+  // 经过 SceneSpec 归一化后空名称仍保留
+  assert.equal(sceneSpec.normalizeSceneSpec(spec).rooms[0].name, '');
 });
 
 test('floorplan-parser: crossCheckResults 一致时无 diff，分歧项降级置信度', () => {
