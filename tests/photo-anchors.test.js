@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const anchors = require('../utils/photo-anchors');
-const { parsePhotoRecognition } = require('../utils/photo-recognizer');
+const { parsePhotoRecognition, recognizePhotoItems } = require('../utils/photo-recognizer');
 const { getDemoFloorplan } = require('../utils/floorplan');
 
 test('normalizeAnchor：默认值与安全夹紧', () => {
@@ -106,4 +106,46 @@ test('applyPaletteToFloorplan / wallColorsFromPalette：主色柔和同步', () 
   assert.match(walls.wallColor, /^#[0-9a-f]{6}$/);
   assert.match(walls.innerWallColor, /^#[0-9a-f]{6}$/);
   assert.notEqual(walls.wallColor, walls.innerWallColor);
+});
+
+test('recognizePhotoItems：复用异步任务接口并解析家具框与配色', async () => {
+  const calls = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (opts.method === 'POST') {
+      return { statusCode: 202, data: JSON.stringify({ task_id: 'photo-task-1', status: 'pending' }) };
+    }
+    return {
+      statusCode: 200,
+      data: JSON.stringify({
+        task_id: 'photo-task-1',
+        status: 'done',
+        result: {
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                items: [
+                  { label: '沙发', modelId: 'sofa', bbox: [0.2, 0.55, 0.6, 0.85], confidence: 0.9 },
+                  { label: '茶几', modelId: 'coffee-table', bbox: [0.35, 0.7, 0.52, 0.82], confidence: 0.8 },
+                ],
+                palette: { floor: '#d9c8b4', wall: '#f3eadc', accent: '#8a6a4f' },
+              }),
+            },
+          }],
+        },
+      }),
+    };
+  };
+  const res = await recognizePhotoItems({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    endpoint: 'https://example.test/v1/chat/completions?sharecode=DWX3',
+    requestFn,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.items.length, 2);
+  assert.equal(res.palette.floor, '#d9c8b4');
+  assert.equal(calls[0].url, 'https://example.test/v1/tasks?sharecode=DWX3');
+  const body = JSON.parse(calls[0].data);
+  assert.match(body.messages[0].content, /bbox/);
+  assert.match(body.messages[0].content, /palette/);
 });
