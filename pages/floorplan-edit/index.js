@@ -6,6 +6,7 @@ const {
   fillFloorplanGaps,
   alignRoomsToBounds,
   reconcileCutouts,
+  reconcileOutline,
 } = require('../../utils/floorplan-parser');
 const { normalizeSceneSpec } = require('../../utils/scene-spec');
 const {
@@ -15,7 +16,7 @@ const {
   applyRoomResizeFree,
   rebuildDerivedWalls,
 } = require('../../utils/floorplan-ambiguity');
-const { recognizeFloorplanDual } = require('../../utils/floorplan-recognizer');
+const { recognizeFloorplanStaged } = require('../../utils/floorplan-recognizer');
 const { APP_CONFIG, getRecognizeEndpoint } = require('../../utils/app-config');
 const planStore = require('../../utils/plan-store');
 
@@ -167,6 +168,7 @@ Page({
     boundsDepth: '',
     cutoutMode: false,
     cutoutCount: 0,
+    outlineVertexCount: 0,
     gapStats: { gapArea: 0, coverage: 1, cutoutArea: 0, totalArea: 0, envelopeArea: 0 },
   },
 
@@ -191,6 +193,7 @@ Page({
     this.panDrag = null;
     this.pinch = null;
     this.cutoutDrag = null;
+    this.outlineDrag = null;
     this.canvasZoom = 1;
     this.canvasPanX = 0;
     this.canvasPanY = 0;
@@ -284,17 +287,19 @@ Page({
           cb(0);
         }
       }
-      compressAndApply(path, 60, 1200, function (firstPath) {
+      // 两阶段识别需在同一张图上推理两次，单次须低于托管网关 60s 限时：
+      // 首档压到 900px/q50，超过 220KB 再压到 760px/q45。
+      compressAndApply(path, 50, 900, function (firstPath) {
         if (!firstPath || firstPath === path) {
           apply(path);
           return;
         }
         getFileSize(firstPath, function (size) {
-          if (!(size > 350 * 1024)) {
+          if (!(size > 220 * 1024)) {
             apply(firstPath);
             return;
           }
-          compressAndApply(firstPath, 45, 1000, function (secondPath) {
+          compressAndApply(firstPath, 45, 760, function (secondPath) {
             apply(secondPath || firstPath);
           });
         });
@@ -364,15 +369,14 @@ Page({
     }
     if (this.data.recognizing) return;
     this.setData({ recognizing: true, recognizeError: '' });
-    recognizeFloorplanDual({
+    recognizeFloorplanStaged({
       imagePath: this.data.imagePath,
       endpoint: getRecognizeEndpoint(),
       model: APP_CONFIG.recognizeModel,
-      timeoutMs: 90000,
-      skipSecondary: true,
+      timeoutMs: 120000,
     })
       .then(function (res) {
-        if (!res || !res.ok || !res.primary) {
+        if (!res || !res.ok || !res.raw) {
           self.setData({
             recognizing: false,
             recognizeError: failureMessage(res && res.error),
@@ -380,15 +384,15 @@ Page({
           self.showToast('识别失败，已降级为手动录入');
           return;
         }
-        const normalized = normalizeRawFloorplan(res.primary);
+        const normalized = normalizeRawFloorplan(res.raw);
         const alignedResult = alignRoomsToBounds(normalized, {});
         const aligned = alignedResult.aligned === true;
         const alignedSpec = aligned ? alignedResult.spec : normalized;
         const filled = fillFloorplanGaps(alignedSpec);
         self.spec = filled.spec;
-        self.primaryRaw = res.primary;
-        self.secondaryRaw = res.secondary || null;
-        self.crossCheck = res.crossCheck || null;
+        self.primaryRaw = res.raw;
+        self.secondaryRaw = null;
+        self.crossCheck = null;
         self.currentVersionId = null;
         self.currentVersionName = '';
         self.setData({
@@ -402,22 +406,15 @@ Page({
         self.refreshDerived();
         self.syncRoomsFromSpec();
         const fixedCount = filled.filledCount + filled.mergedCount + filled.addedRooms;
+        const vertices = Array.isArray(filled.spec.outline) ? filled.spec.outline.length : 0;
         const cutoutCount = Array.isArray(filled.spec.cutouts) ? filled.spec.cutouts.length : 0;
-        if (cutoutCount > 0) {
-          self.showToast(
-            '识别完成，已保留 ' + cutoutCount + ' 处室外缺角' +
-              (fixedCount > 0 ? '，补齐 ' + fixedCount + ' 处室内空隙' : '')
-          );
-        } else if (aligned || fixedCount > 0) {
-          self.showToast(
-            '识别完成，已对齐外框' +
-              (fixedCount > 0 ? '，补齐 ' + fixedCount + ' 处室内空隙' : '')
-          );
-        } else if (!res.secondary && !res.skippedSecondary) {
-          self.showToast('第二模型复核失败，已降级为单模型结果');
-        } else {
-          self.showToast('识别完成，请核对并修正');
-        }
+        self.showToast(
+          '已定外轮廓（' + vertices + ' 顶点）并在轮廓内分割 ' +
+            filled.spec.rooms.length + ' 个房间' +
+            (cutoutCount > 0 ? '，保留 ' + cutoutCount + ' 处室外缺角' : '') +
+            (fixedCount > 0 ? '，补齐 ' + fixedCount + ' 处室内空隙' : '') +
+            (res.degraded ? '（内部分割已降级）' : '')
+        );
       })
       .catch(function (err) {
         self.setData({
@@ -748,6 +745,8 @@ Page({
         envelopeArea: coverageInfo.envelopeArea || 0,
       },
       cutoutCount: (coverageInfo.cutoutBoxes || []).length,
+      outlineVertexCount:
+        this.spec && Array.isArray(this.spec.outline) ? this.spec.outline.length : 0,
       readyToLoad: report.readyToLoad,
       stats: report.stats || { errors: 0, warnings: 0, infos: 0 },
       chainText: this.describeChain(),
@@ -1046,6 +1045,10 @@ Page({
   /* ------------------------- 室外缺角标注 ------------------------- */
 
   onToggleCutoutMode: function () {
+    if (this.spec && Array.isArray(this.spec.outline) && this.spec.outline.length >= 3) {
+      this.showToast('外墙轮廓模式：直接拖动蓝色顶点调整缺角即可');
+      return;
+    }
     const next = !this.data.cutoutMode;
     this.cutoutDrag = null;
     this.setData({ cutoutMode: next });
@@ -1056,6 +1059,23 @@ Page({
   onClearCutouts: function () {
     if (!this.spec) return;
     const next = normalizeSceneSpec(this.spec);
+    if (Array.isArray(next.outline) && next.outline.length >= 3) {
+      const b = next.bounds || { width: 0, depth: 0 };
+      next.outline = [
+        { x: 0, y: 0 },
+        { x: round2(b.width), y: 0 },
+        { x: round2(b.width), y: round2(b.depth) },
+        { x: 0, y: round2(b.depth) },
+      ];
+      next.cutouts = [];
+      this.spec = reconcileOutline(next).spec;
+      this.cutoutDrag = null;
+      this.refreshDerived();
+      this.syncRoomsFromSpec();
+      this.drawCanvas();
+      this.showToast('已恢复矩形外框，拖动蓝色顶点可重新收进缺角');
+      return;
+    }
     next.cutouts = [];
     this.spec = next;
     this.cutoutDrag = null;
@@ -1667,6 +1687,36 @@ Page({
         }
       }
     }
+    // 外轮廓多边形（第一真值）：粗蓝线 + 可拖动顶点
+    const outline = this.spec && Array.isArray(this.spec.outline) ? this.spec.outline : [];
+    if (outline.length >= 3) {
+      ctx.save();
+      ctx.beginPath();
+      for (let v = 0; v < outline.length; v++) {
+        const vx = layout.offX + outline[v].x * layout.scale;
+        const vy = layout.offY + (bounds.depth - outline[v].y) * layout.scale;
+        if (v === 0) ctx.moveTo(vx, vy);
+        else ctx.lineTo(vx, vy);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = '#1d4ed8';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.restore();
+      for (let v = 0; v < outline.length; v++) {
+        const vx = layout.offX + outline[v].x * layout.scale;
+        const vy = layout.offY + (bounds.depth - outline[v].y) * layout.scale;
+        ctx.save();
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#1d4ed8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(vx, vy, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
     if (this.cutoutDrag && this.cutoutDrag.startWorld && this.cutoutDrag.endWorld) {
       const a = this.cutoutDrag.startWorld;
       const b = this.cutoutDrag.endWorld;
@@ -1726,6 +1776,19 @@ Page({
     return out;
   },
 
+  hitOutlineVertex: function (layout, pos) {
+    const outline = this.spec && Array.isArray(this.spec.outline) ? this.spec.outline : [];
+    const bounds = this.spec && this.spec.bounds ? this.spec.bounds : { depth: 0 };
+    for (let i = 0; i < outline.length; i++) {
+      const vx = layout.offX + outline[i].x * layout.scale;
+      const vy = layout.offY + (bounds.depth - outline[i].y) * layout.scale;
+      const dx = pos.x - vx;
+      const dy = pos.y - vy;
+      if (dx * dx + dy * dy <= 22 * 22) return i;
+    }
+    return -1;
+  },
+
   startPinchFromTouches: function (points) {
     if (!points || points.length < 2) return false;
     const layout = this.getLayout();
@@ -1741,6 +1804,7 @@ Page({
     this.roomDrag = null;
     this.resizeDrag = null;
     this.panDrag = null;
+    this.outlineDrag = null;
     this.pinch = {
       startDist: dist,
       startZoom: this.canvasZoom > 0 ? this.canvasZoom : 1,
@@ -1790,10 +1854,18 @@ Page({
     this.roomDrag = null;
     this.panDrag = null;
     this.cutoutDrag = null;
+    this.outlineDrag = null;
     const selectedId = this.data.selectedRoomId;
     const world = this.canvasToWorld(layout, pos.x, pos.y);
     if (this.data.cutoutMode) {
       this.cutoutDrag = { startWorld: world, endWorld: world };
+      return;
+    }
+    // 0) 外轮廓顶点优先命中（拖动即可修正缺角，自动裁掉越界房间）
+    const outlineIndex = this.hitOutlineVertex(layout, pos);
+    if (outlineIndex >= 0) {
+      this.outlineDrag = { index: outlineIndex, moved: false };
+      this.drawCanvas();
       return;
     }
     const rooms = Array.isArray(this.spec.rooms) ? this.spec.rooms : [];
@@ -1889,6 +1961,27 @@ Page({
     if (!layout) return;
     const pos = this.getTouchPoint(e);
     if (!pos) return;
+
+    if (this.outlineDrag && touchCount < 2) {
+      const world = this.canvasToWorld(layout, pos.x, pos.y);
+      const b = this.spec.bounds || { width: 0, depth: 0 };
+      const next = normalizeSceneSpec(this.spec);
+      const pts = next.outline.slice();
+      pts[this.outlineDrag.index] = {
+        x: round2(Math.max(0, Math.min(b.width, world.x))),
+        y: round2(Math.max(0, Math.min(b.depth, world.y))),
+      };
+      next.outline = pts;
+      const reconciled = reconcileOutline(next);
+      if (reconciled.spec.outline && reconciled.spec.outline.length >= 3) {
+        this.spec = reconciled.spec;
+        this.outlineDrag.moved = true;
+        this.refreshDerived();
+        this.syncRoomsFromSpec();
+        this.drawCanvas();
+      }
+      return;
+    }
 
     if (this.panDrag) {
       this.canvasPanX =
@@ -1988,5 +2081,8 @@ Page({
     this.resizeDrag = null;
     this.roomDrag = null;
     this.panDrag = null;
+    const moved = !!(this.outlineDrag && this.outlineDrag.moved);
+    this.outlineDrag = null;
+    if (moved) this.showToast('外轮廓顶点已更新，房间已按新轮廓裁切');
   },
 });

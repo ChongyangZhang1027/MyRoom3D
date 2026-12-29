@@ -1,7 +1,7 @@
 <view class="page">
   <view class="hero">
     <text class="hero-title">平面图识别与修正</text>
-    <text class="hero-sub">上传平面图 → 自动识别 → 人工修正 → 保存版本并载入主场景。外框是图纸最大外接矩形；外墙外的缺角标为灰色斜线「室外缺角」，不会被自动填成房间；室内连续铺满，红色斜线为室内未覆盖空隙。支持不规则房型、房间重叠与留空名称。识别由服务端完成，无需任何配置。</text>
+    <text class="hero-sub">上传平面图 → 先定外墙轮廓多边形 → 只在轮廓内分割房间 → 人工修正 → 保存版本并载入主场景。蓝色粗线与白色圆点是真实外墙轮廓（第一真值），可直接拖动顶点修正；轮廓外灰色斜线是室外缺角，绝不会填成房间；轮廓内红色斜线是未覆盖空隙。识别由服务端完成，无需任何配置。</text>
   </view>
 
   <view class="card">
@@ -16,7 +16,7 @@
     </view>
     <view class="inline-actions">
       <view class="ghost-btn" bindtap="onChooseImage">选择图片</view>
-      <button class="primary-btn flex-btn" loading="{{recognizing}}" disabled="{{recognizing}}" bindtap="onRecognize">{{recognizing ? '双模型识别中...' : '开始识别'}}</button>
+      <button class="primary-btn flex-btn" loading="{{recognizing}}" disabled="{{recognizing}}" bindtap="onRecognize">{{recognizing ? '先定轮廓再分割中...' : '开始识别'}}</button>
     </view>
     <view wx:if="{{recognizeError}}" class="error-note">{{recognizeError}}</view>
     <view class="api-note">识别失败时可使用下方「载入示例户型」或「手动录入」继续，不影响后续修正、校验与保存。</view>
@@ -25,7 +25,7 @@
   <view class="card">
     <view class="section-row">
       <view class="section-title no-margin">② 分区预览与修正</view>
-      <text class="section-tip">点选房间可拖动位置 / 直接删除；拖动手柄调尺寸；双指缩放 / 空白处拖动画布；红色斜线=室内空隙，灰色斜线=室外缺角</text>
+      <text class="section-tip">蓝色粗线=外墙轮廓，拖动白色顶点可收进/放出缺角；点选房间拖动/删除、拖手柄调尺寸；双指缩放、空白处拖动画布；红色斜线=室内空隙，灰色斜线=室外缺角</text>
     </view>
     <view class="canvas-wrap">
       <canvas type="2d" id="fpCanvas" class="fp-canvas" bindtouchstart="onCanvasTouchStart" catchtouchmove="onCanvasTouchMove" bindtouchend="onCanvasTouchEnd" bindtouchcancel="onCanvasTouchEnd"></canvas>
@@ -37,7 +37,8 @@
         <view class="toolbar-btn wide" catchtap="onZoomReset">适应</view>
         <view class="toolbar-btn wide" catchtap="onFillGaps">铺满</view>
         <view class="toolbar-btn wide {{cutoutMode ? 'active' : ''}}" catchtap="onToggleCutoutMode">{{cutoutMode ? '退出标缺角' : '标缺角'}}</view>
-        <view wx:if="{{cutoutCount > 0}}" class="toolbar-btn wide" catchtap="onClearCutouts">清除缺角</view>
+        <view wx:if="{{outlineVertexCount > 0}}" class="toolbar-btn wide" catchtap="onClearCutouts">恢复矩形</view>
+        <view wx:elif="{{cutoutCount > 0}}" class="toolbar-btn wide" catchtap="onClearCutouts">清除缺角</view>
         <view class="toolbar-btn wide {{showUnderlay ? 'active' : ''}}" catchtap="onToggleUnderlay">底图对齐</view>
       </view>
       <view wx:if="{{selectedRoomId !== null && !cutoutMode}}" class="canvas-delete-btn" catchtap="onDeleteSelectedRoom">删除选中</view>
@@ -53,7 +54,7 @@
         <input class="bounds-input" type="digit" value="{{boundsDepth}}" data-field="depth" bindinput="onBoundsInput" bindblur="onBoundsBlur" />
       </view>
     </view>
-    <view class="coverage-note {{gapStats.gapArea > 0.01 ? 'has-gap' : ''}}">室外缺角 {{gapStats.cutoutArea}} ㎡ · 室内 {{gapStats.totalArea}} ㎡；{{gapStats.gapArea > 0.01 ? '室内未覆盖 ' + gapStats.gapArea + ' ㎡，可点「铺满」补齐或点「标缺角」改为缺角' : '室内已铺满，无空隙'}}</view>
+    <view class="coverage-note {{gapStats.gapArea > 0.01 ? 'has-gap' : ''}}">{{outlineVertexCount > 0 ? '外墙轮廓 ' + outlineVertexCount + ' 顶点 · ' : ''}}室外缺角 {{gapStats.cutoutArea}} ㎡ · 室内 {{gapStats.totalArea}} ㎡；{{gapStats.gapArea > 0.01 ? '室内未覆盖 ' + gapStats.gapArea + ' ㎡，可点「铺满」补齐或拖动蓝色轮廓顶点调整边界' : '室内已铺满，无空隙'}}</view>
     <view class="confidence-row">
       <view class="confidence-main">
         <text class="confidence-label">综合置信度</text>

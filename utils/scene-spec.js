@@ -21,7 +21,7 @@ const SOURCE_NAMES = ['floorplan', 'roomVisual', 'photo', 'furniture'];
 const FURNITURE_SOURCES = ['preset', 'photo', 'video', 'manual'];
 const MESH_TYPES = ['glb', '3dgs', 'pcd'];
 const DEFAULT_COLORS = ['#e6f0fa', '#f6e7d7', '#f1e8f7', '#f8eedb', '#e3f4f1', '#edf2e4'];
-const GEOMETRY_FIELDS = ['bounds', 'rooms', 'walls', 'dimensionChain', 'cutouts'];
+const GEOMETRY_FIELDS = ['bounds', 'rooms', 'walls', 'dimensionChain', 'cutouts', 'outline'];
 
 function round2(value) {
   const n = Number(value);
@@ -187,6 +187,36 @@ function normalizeCutouts(cutouts) {
     .filter(function (item) {
       return item.width > 0.01 && item.depth > 0.01;
     });
+}
+
+/**
+ * 归一化外轮廓多边形顶点列表（逆时针、闭合隐含，单位米）。
+ * 真正的外轮廓几何校验与坐标平移由 floorplan-outline.normalizeOutline 负责。
+ */
+function normalizeOutlinePoints(points) {
+  if (!Array.isArray(points)) return [];
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    const item = points[i];
+    if (!item || typeof item !== 'object') continue;
+    const x = parseNumber(item.x);
+    const y = parseNumber(item.y);
+    if (x === null || y === null) continue;
+    const p = { x: round2(x), y: round2(y) };
+    if (out.length > 0) {
+      const prev = out[out.length - 1];
+      if (Math.abs(prev.x - p.x) < 0.02 && Math.abs(prev.y - p.y) < 0.02) continue;
+    }
+    out.push(p);
+  }
+  if (out.length > 2) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (Math.abs(first.x - last.x) < 0.02 && Math.abs(first.y - last.y) < 0.02) {
+      out.pop();
+    }
+  }
+  return out.length >= 3 ? out : [];
 }
 
 function normalizeOpenings(openings) {
@@ -401,6 +431,7 @@ function normalizeSceneSpec(spec) {
     rooms: normalizeRooms(input.rooms),
     walls: normalizeWalls(input.walls),
     cutouts: normalizeCutouts(input.cutouts),
+    outline: normalizeOutlinePoints(input.outline),
     furniture: normalizeFurniture(input.furniture),
     lighting: normalizeLighting(input.lighting),
     textures: normalizeTextures(input.textures),
@@ -415,6 +446,7 @@ function normalizeSceneSpec(spec) {
     rooms: true,
     walls: true,
     cutouts: true,
+    outline: true,
     furniture: true,
     lighting: true,
     textures: true,
@@ -488,6 +520,17 @@ function validateSceneSpec(spec) {
     bounds.height > 0;
   if (!boundsValid) {
     errors.push('INVALID_BOUNDS: bounds.width/depth/height 需为正有限数');
+  }
+  if (spec.outline !== undefined && spec.outline !== null && spec.outline.length > 0) {
+    if (!Array.isArray(spec.outline) || spec.outline.length < 3) {
+      errors.push('INVALID_OUTLINE: outline 至少需要 3 个顶点');
+    } else {
+      spec.outline.forEach(function (p, index) {
+        if (!p || !isFiniteNumber(p.x) || !isFiniteNumber(p.y)) {
+          errors.push('INVALID_OUTLINE: outline[' + index + '] 顶点坐标无效');
+        }
+      });
+    }
   }
   if (!Array.isArray(spec.rooms) || spec.rooms.length === 0) {
     errors.push('INVALID_ROOMS: rooms 不能为空');
@@ -713,6 +756,8 @@ function fromFloorplan(fp, options) {
     bounds: bounds,
     rooms: rooms,
     walls: walls,
+    cutouts: normalizeCutouts(fp.cutouts),
+    outline: normalizeOutlinePoints(fp.outline),
     furniture: furniture,
     meta: {
       id: fp.id || null,
@@ -781,6 +826,9 @@ function toFloorplan(spec) {
         width: cutout.width,
         depth: cutout.depth,
       };
+    }),
+    outline: s.outline.map(function (p) {
+      return { x: p.x, y: p.y };
     }),
     bounds: {
       width: s.bounds.width,
@@ -913,6 +961,8 @@ function mergeSource(spec, sourceName, patch, options) {
         out.walls = normalizeWalls(incoming.walls);
       } else if (field === 'cutouts') {
         out.cutouts = normalizeCutouts(incoming.cutouts);
+      } else if (field === 'outline') {
+        out.outline = normalizeOutlinePoints(incoming.outline);
       } else if (field === 'dimensionChain') {
         out.dimensionChain = clone(incoming.dimensionChain);
       }

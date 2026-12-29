@@ -1,0 +1,176 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const outlineLib = require('../utils/floorplan-outline');
+const parser = require('../utils/floorplan-parser');
+const recognizer = require('../utils/floorplan-recognizer');
+
+// 9.8 × 13.4 最大外接框，右上角 0.9 × 5.6 室外缺角（x: 8.9~9.8, y: 7.8~13.4）
+const L_OUTLINE = [
+  { x: 0, y: 0 },
+  { x: 9.8, y: 0 },
+  { x: 9.8, y: 7.8 },
+  { x: 8.9, y: 7.8 },
+  { x: 8.9, y: 13.4 },
+  { x: 0, y: 13.4 },
+];
+
+function makeResponse(obj) {
+  return {
+    statusCode: 200,
+    data: {
+      choices: [{ message: { content: JSON.stringify(obj) } }],
+    },
+  };
+}
+
+test('normalizeOutline：归一化 L 形轮廓、面积与外接框', () => {
+  const info = outlineLib.normalizeOutline(L_OUTLINE);
+  assert.equal(info.valid, true);
+  assert.equal(info.points.length, 6);
+  assert.equal(info.bounds.width, 9.8);
+  assert.equal(info.bounds.depth, 13.4);
+  assert.ok(Math.abs(info.area - (9.8 * 13.4 - 0.9 * 5.6)) < 0.001);
+  assert.ok(outlineLib.signedArea(info.points) > 0, '顶点应为逆时针');
+});
+
+test('normalizeOutline：自交多边形被判无效', () => {
+  const bowtie = [
+    { x: 0, y: 0 },
+    { x: 4, y: 4 },
+    { x: 4, y: 0 },
+    { x: 0, y: 4 },
+  ];
+  const info = outlineLib.normalizeOutline(bowtie);
+  assert.equal(info.valid, false);
+  assert.ok(info.errors.some((e) => e.indexOf('SELF_INTERSECT') >= 0));
+});
+
+test('pointInPolygon / outlineToCutouts：缺角属于室外', () => {
+  const pts = outlineLib.normalizeOutline(L_OUTLINE).points;
+  assert.equal(outlineLib.pointInPolygon(9.2, 10.0, pts), false);
+  assert.equal(outlineLib.pointInPolygon(8.5, 10.0, pts), true);
+  assert.equal(outlineLib.pointInPolygon(5.0, 3.0, pts), true);
+  const cutouts = outlineLib.outlineToCutouts(pts, { width: 9.8, depth: 13.4 });
+  assert.equal(cutouts.length, 1);
+  assert.equal(cutouts[0].x, 8.9);
+  assert.equal(cutouts[0].y, 7.8);
+  assert.equal(cutouts[0].width, 0.9);
+  assert.equal(cutouts[0].depth, 5.6);
+});
+
+test('normalizeRawFloorplan：outline 优先派生 bounds/cutouts 并裁掉缺角内房间', () => {
+  const raw = {
+    bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+    outline: L_OUTLINE,
+    rooms: [
+      { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+      { id: 'top', name: '卧室', x: 0, y: 7.8, width: 8.9, depth: 5.6 },
+      { id: 'wrong', name: '不应存在', x: 8.9, y: 7.8, width: 0.9, depth: 5.6 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  assert.equal(spec.bounds.width, 9.8);
+  assert.equal(spec.bounds.depth, 13.4);
+  assert.equal(spec.outline.length, 6);
+  assert.equal(spec.cutouts.length, 1);
+  assert.equal(spec.rooms.length, 2, '整个落在缺角内的房间应被删除');
+  assert.deepEqual(
+    spec.rooms.map((r) => r.id),
+    ['main', 'top']
+  );
+  const cov = parser.computeCoverage(spec);
+  assert.equal(cov.gapArea, 0);
+  assert.equal(cov.coverage, 1);
+  assert.equal(cov.cutoutArea, 0.9 * 5.6);
+  assert.ok(Math.abs(cov.totalArea - (9.8 * 13.4 - 0.9 * 5.6)) < 0.001);
+});
+
+test('fillFloorplanGaps：只补室内空隙，不往缺角填房间', () => {
+  const raw = {
+    bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+    outline: L_OUTLINE,
+    rooms: [
+      { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+      { id: 'top', name: '卧室', x: 0, y: 7.8, width: 8.9, depth: 5.6 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  const filled = parser.fillFloorplanGaps(spec);
+  assert.equal(filled.coverage, 1);
+  assert.equal(filled.gapArea, 0);
+  for (const room of filled.spec.rooms) {
+    assert.equal(outlineLib.pointInPolygon(room.x + room.width - 0.01, room.y + room.depth - 0.01, filled.spec.outline), true);
+  }
+});
+
+test('reconcileOutline：部分侵入缺角的房间被裁切', () => {
+  const raw = {
+    bounds: { width: 9.8, depth: 13.4 },
+    outline: L_OUTLINE,
+    rooms: [
+      { id: 'top', name: '卧室', x: 0, y: 7.8, width: 9.8, depth: 5.6 },
+    ],
+  };
+  const result = parser.reconcileOutline(raw);
+  assert.equal(result.clippedRooms, 1);
+  assert.equal(result.spec.rooms[0].width, 8.9);
+});
+
+test('alignRoomsToBounds：同时缩放 outline 顶点与房间', () => {
+  const raw = {
+    bounds: { width: 9.8, depth: 13.4 },
+    outline: L_OUTLINE.map((p) => ({ x: p.x * 0.9, y: p.y * 0.9 })),
+    rooms: [
+      { id: 'main', name: '起居室', x: 0, y: 0, width: 8.82, depth: 7.02 },
+      { id: 'top', name: '卧室', x: 0, y: 7.02, width: 8.01, depth: 5.04 },
+    ],
+  };
+  const result = parser.alignRoomsToBounds(raw, {});
+  assert.equal(result.aligned, true);
+  const maxX = Math.max(...result.spec.outline.map((p) => p.x));
+  const maxY = Math.max(...result.spec.outline.map((p) => p.y));
+  assert.ok(Math.abs(maxX - 9.8) < 0.1);
+  assert.ok(Math.abs(maxY - 13.4) < 0.1);
+});
+
+test('recognizeFloorplanStaged：阶段 1 只定轮廓，阶段 2 只在轮廓内分割', async () => {
+  const calls = [];
+  const requestFn = (opts) => {
+    const parsed = JSON.parse(opts.data);
+    calls.push(parsed);
+    if (calls.length === 1) {
+      return makeResponse({
+        confidence: 0.9,
+        outline: L_OUTLINE,
+        bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+        dimensionChain: { x: [8.9, 0.9], y: [7.8, 5.6] },
+      });
+    }
+    return makeResponse({
+      confidence: 0.85,
+      rooms: [
+        { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+        { id: 'top', name: '卧室', x: 0, y: 7.8, width: 8.9, depth: 5.6 },
+      ],
+    });
+  };
+  const result = await recognizer.recognizeFloorplanStaged({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    endpoint: 'https://example.test/v1/chat/completions',
+    requestFn,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(result.degraded, false);
+  assert.equal(result.outline.length, 6);
+  assert.match(calls[0].messages[0].content, /外轮廓识别助手/);
+  assert.doesNotMatch(calls[0].messages[1].content[0].text, /rooms/);
+  assert.match(calls[1].messages[0].content, /室内分区识别助手/);
+  assert.match(calls[1].messages[1].content[0].text, /8\.90,13\.40/);
+  assert.equal(result.raw.rooms.length, 2);
+  assert.equal(result.raw.cutouts.length, 1);
+  const spec = parser.normalizeRawFloorplan(result.raw);
+  assert.equal(parser.computeCoverage(spec).gapArea, 0);
+});

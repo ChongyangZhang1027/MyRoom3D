@@ -11,6 +11,7 @@
  */
 const { crossCheckResults } = require('./floorplan-parser');
 const { detectMirror } = require('./floorplan-ambiguity');
+const outlineLib = require('./floorplan-outline');
 
 const DEFAULT_TIMEOUT_MS = 90000;
 const DEFAULT_SECONDARY_TIMEOUT_MS = 30000;
@@ -52,6 +53,56 @@ const SYSTEM_PROMPT =
   '"rooms":[{"id":"字符串","name":"中文房间名或空字符串","x":数字,"y":数字,"width":数字,"depth":数字}],' +
   '"dimensionChain":{"x":[分段米数],"y":[分段米数]}}。' +
   '看不清的尺寸请降低 confidence，不要臆造。';
+
+/* ==================== 两阶段：先定外轮廓，再内部分割 ==================== */
+const OUTLINE_SYSTEM_PROMPT =
+  '你是平面图外轮廓识别助手。只输出一个 JSON 对象，不输出解释文字、Markdown 或代码块。' +
+  '任务：沿图纸最外侧的粗黑实线外墙走一圈，输出这个闭合多边形的所有转角顶点。' +
+  '坐标系：原点在轮廓左下角，x 向右、y 向上，单位米，所有数值保留 2 位小数；' +
+  '顶点从左下角附近开始按逆时针排列，首尾不重复。' +
+  '外轮廓规则（最重要）：' +
+  '1) 房子轮廓通常是 L 形/凹形/带缺角的正交多边形，不是简单矩形。' +
+  '图纸标注的总宽/总深（例如 9.80、13.40）只是最大外接矩形 bounds，不代表每个角落都有墙。' +
+  '2) 外接矩形以内、粗黑外墙以外的空白角、凹口、退台、楼梯外侧等全部属于室外，' +
+  '必须让多边形在这些位置真实拐进去，绝不能为了凑满总尺寸而把轮廓补成完整矩形。' +
+  '3) 门洞、窗洞、室内隔墙、家具、尺寸标注线与文字都不是外轮廓顶点，不要在这些位置加转角。' +
+  '4) 只标外墙真实转角，顶点数宜 4~12 个。' +
+  '5) bounds.width / bounds.depth 取外墙最大外接宽深（最左到最右、最下到最上），应与图纸标注总尺寸一致。' +
+  '6) 沿外墙逐段读尺寸链：外墙常有 2~3 级台阶，每一级水平/垂直外墙的转角都要单独列为一个顶点，' +
+  '不要跳过中间台阶或把多级台阶合并成一条直线；顶点坐标应尽量等于尺寸链分段累加值。' +
+  'JSON 契约：{"confidence":0~1,"outline":[{"x":数字,"y":数字}],' +
+  '"bounds":{"width":数字,"depth":数字,"height":数字},"dimensionChain":{"x":[分段米数],"y":[分段米数]}}。' +
+  '禁止输出 rooms、cutouts 或任何解释；看不清请降低 confidence，不要臆造。';
+const OUTLINE_HINT =
+  '第一步（只做外轮廓）：请仔细沿粗黑外墙走一圈，先忽略所有室内隔墙、房间名称、家具和尺寸线，' +
+  '只输出外墙围成的闭合多边形顶点 outline、最大外接框 bounds 与尺寸链。' +
+  '特别注意右上角、左上角等外墙缺失的凹角，以及每一级台阶的起止位置，必须在多边形上逐个真实拐进去，' +
+  '不能补成矩形，也不能把多级台阶合并成一级。';
+const ROOMS_SYSTEM_PROMPT =
+  '你是平面图室内分区识别助手。只输出一个 JSON 对象，不输出解释文字、Markdown 或代码块。' +
+  '外轮廓多边形已由前一步确定，是唯一真值；你不许修改它，也不许在轮廓外生成任何房间。' +
+  '坐标系：原点在轮廓左下角，x 向右、y 向上，单位米，所有数值保留 2 位小数。' +
+  '房间规则：' +
+  '1) 每个 room 是轴对齐矩形 {"id":"字符串","name":"中文房间名或空字符串","x":数字,"y":数字,"width":数字,"depth":数字}，' +
+  '必须完全落在已定外轮廓内，绝不越出轮廓或覆盖室外凹角。' +
+  '2) 轮廓内真实室内应被房间矩形连续覆盖、不留空隙；允许相邻房间矩形略微重叠以贴合不规则边界，重叠优先于留空。' +
+  '3) 不要把一个连续空间切碎成很多小矩形：小门廊、玄关、过道、入口凹口默认并入相邻主房间，' +
+  '只有图纸明确画成独立封闭房间时才单独输出；分区总数宜 6~10 个。' +
+  '4) 认不出用途的室内空间（电梯井、设备间、管井）也必须输出矩形覆盖，name 填 ""，不要编造名称。' +
+  '5) name 只用简短平实中文房间名（客厅、餐厅、厨房、卧室、主卧、次卧、卫生间、书房、阳台、玄关、电梯井、楼梯、储藏间），' +
+  '严禁营销化形容词（如"仪式餐厅""宽奢客厅""静谧次卧"）。' +
+  'JSON 契约：{"confidence":0~1,"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}]}。' +
+  '禁止输出 outline、bounds、cutouts 或解释文字。';
+function buildRoomsHint(outlineInfo) {
+  const points = outlineInfo && outlineInfo.points ? outlineInfo.points : [];
+  return (
+    '第二步（只在已定外轮廓内做房间分割）：\n' +
+    outlineLib.describeOutline(points) +
+    '\n轮廓顶点 JSON：' +
+    JSON.stringify(points) +
+    '\n请只输出该轮廓内部的 rooms，所有房间矩形必须完全位于轮廓内，绝不能填补轮廓外的缺角。'
+  );
+}
 
 function failure(error, extra) {
   const out = { ok: false, error: error || '识别失败', fallback: 'manual' };
@@ -587,14 +638,307 @@ function recognizeFloorplanDual(options) {
     });
 }
 
+function isDirectStageObject(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (data.choices !== undefined || data.content !== undefined || data.error !== undefined) {
+    return false;
+  }
+  return !!(
+    Array.isArray(data.rooms) ||
+    data.room !== undefined ||
+    Array.isArray(data.outline) ||
+    data.outline !== undefined ||
+    data.boundary !== undefined
+  );
+}
+
+/** 单阶段通用请求：给定 system/user 提示词，返回解析后的 JSON 对象 */
+function requestStage(imagePath, opts, systemPrompt, userText, temperature) {
+  const endpoint = typeof opts.endpoint === 'string' ? opts.endpoint.trim() : '';
+  const apiKey = typeof opts.apiKey === 'string' ? opts.apiKey : '';
+  if (!endpoint) {
+    return Promise.resolve(
+      failure('识别服务暂不可用，请稍后重试或使用示例户型 / 手动录入')
+    );
+  }
+  if (!imagePath) return Promise.resolve(failure('缺少平面图图片'));
+  const timeoutMs =
+    isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+  return readImageAsDataUrl(imagePath)
+    .then(function (dataUrl) {
+      const imageUrl =
+        dataUrl ||
+        (typeof opts.imageUrl === 'string' && opts.imageUrl
+          ? opts.imageUrl
+          : String(imagePath));
+      const body = {
+        model: opts.model || DEFAULT_MODEL,
+        temperature: isFiniteNumber(temperature) ? temperature : 0.1,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: userText },
+              { type: 'image_url', image_url: { url: imageUrl } },
+            ],
+          },
+        ],
+      };
+      return requestJson(body, {
+        endpoint: endpoint,
+        apiKey: apiKey,
+        timeoutMs: timeoutMs,
+        requestFn: opts.requestFn,
+      });
+    })
+    .then(function (response) {
+      const data = normalizeResponse(response);
+      let raw;
+      let content = '';
+      if (isDirectStageObject(data)) {
+        raw = data;
+        content = JSON.stringify(data);
+      } else {
+        content = extractContent(data);
+        raw = parseJsonContent(content);
+      }
+      return {
+        ok: true,
+        raw: raw,
+        content: content,
+        model: opts.model || DEFAULT_MODEL,
+      };
+    })
+    .catch(function (err) {
+      return failure(
+        sanitizeError(err && err.message ? err.message : '识别失败', apiKey)
+      );
+    });
+}
+
+/** 阶段 1：只识别粗黑外墙围成的闭合多边形，不输出房间 */
+function recognizeOutline(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const userText =
+    (typeof opts.outlineHint === 'string' && opts.outlineHint
+      ? opts.outlineHint
+      : OUTLINE_HINT) +
+    '\n请按以下 JSON 结构返回：' +
+    '{"confidence":0~1,"outline":[{"x":0,"y":0}],' +
+    '"bounds":{"width":米,"depth":米,"height":米},"dimensionChain":{"x":[],"y":[]}}。' +
+    '坐标原点在左下角，x 向右、y 向上，单位米，禁止输出解释文字。';
+  return requestStage(
+    opts.imagePath,
+    opts,
+    OUTLINE_SYSTEM_PROMPT,
+    userText,
+    opts.outlineTemperature
+  ).then(function (res) {
+    if (!res || !res.ok) {
+      return Object.assign({ stage: 'outline' }, res || failure('外轮廓识别失败'));
+    }
+    const info = outlineLib.normalizeOutline(res.raw.outline, res.raw.bounds);
+    if (!info.valid) {
+      return failure('外轮廓识别无效：' + (info.errors[0] || '顶点不足'), {
+        stage: 'outline',
+        raw: res.raw,
+        content: res.content,
+      });
+    }
+    return {
+      ok: true,
+      stage: 'outline',
+      raw: res.raw,
+      outline: info.points,
+      bounds: info.bounds,
+      outlineInfo: info,
+      content: res.content,
+      model: res.model,
+    };
+  });
+}
+
+/** 阶段 2：把已定轮廓注入提示词，只在该轮廓内部做房间分割 */
+function recognizeRoomsInOutline(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const info = outlineLib.normalizeOutline(opts.outline, opts.bounds);
+  if (!info.valid) {
+    return Promise.resolve(
+      failure('缺少有效外轮廓，无法做内部房间分割', { stage: 'rooms' })
+    );
+  }
+  const userText =
+    (typeof opts.roomsHint === 'string' && opts.roomsHint
+      ? opts.roomsHint
+      : buildRoomsHint(info)) +
+    '\n请按以下 JSON 结构返回：' +
+    '{"confidence":0~1,"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}]}。' +
+    '坐标原点在左下角，x 向右、y 向上，单位米，禁止输出解释文字。';
+  return requestStage(
+    opts.imagePath,
+    opts,
+    ROOMS_SYSTEM_PROMPT,
+    userText,
+    opts.roomsTemperature
+  ).then(function (res) {
+    if (!res || !res.ok) {
+      return Object.assign({ stage: 'rooms' }, res || failure('房间分割失败'));
+    }
+    const rooms = Array.isArray(res.raw.rooms) ? res.raw.rooms : [];
+    if (rooms.length === 0) {
+      return failure('房间分割结果为空', {
+        stage: 'rooms',
+        raw: res.raw,
+        content: res.content,
+      });
+    }
+    return {
+      ok: true,
+      stage: 'rooms',
+      raw: res.raw,
+      rooms: rooms,
+      outline: info.points,
+      content: res.content,
+      model: res.model,
+    };
+  });
+}
+
+function mergeStagedRaw(stage1, rooms, extraBounds) {
+  const outline = stage1.outline;
+  const bounds = stage1.bounds;
+  const c1 = stage1.raw && typeof stage1.raw.confidence === 'number'
+    ? stage1.raw.confidence
+    : 0.8;
+  const c2 = extraBounds && typeof extraBounds.confidence === 'number'
+    ? extraBounds.confidence
+    : 0.8;
+  const merged = {
+    confidence: round2(Math.min(c1, c2)),
+    outline: outline,
+    bounds: Object.assign(
+      {},
+      bounds,
+      extraBounds && extraBounds.bounds && extraBounds.bounds.height > 0
+        ? { height: extraBounds.bounds.height }
+        : {}
+    ),
+    cutouts: outlineLib.outlineToCutouts(outline, bounds),
+    rooms: rooms,
+  };
+  const chain =
+    (extraBounds && extraBounds.dimensionChain) ||
+    (stage1.raw && stage1.raw.dimensionChain);
+  if (chain) merged.dimensionChain = chain;
+  return merged;
+}
+
+function round2(value) {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * 两阶段识别：先定外轮廓多边形，再只在轮廓内分割房间。
+ * 阶段 2 失败时降级为单阶段房间识别，并仍以阶段 1 的轮廓裁掉室外房间。
+ * 返回 { ok, raw, outline, bounds, stage1, stage2, degraded, ... }；
+ * raw 与 normalizeRawFloorplan 契约兼容。
+ */
+function recognizeFloorplanStaged(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  return recognizeOutline(opts)
+    .then(function (stage1) {
+      if (!stage1 || !stage1.ok) {
+        return {
+          ok: false,
+          error: (stage1 && stage1.error) || '外轮廓识别失败',
+          fallback: 'manual',
+          stage: 'outline',
+          stage1: stage1 || null,
+          stage2: null,
+        };
+      }
+      return recognizeRoomsInOutline(
+        Object.assign({}, opts, {
+          outline: stage1.outline,
+          bounds: stage1.bounds,
+        })
+      ).then(function (stage2) {
+        if (stage2 && stage2.ok) {
+          return {
+            ok: true,
+            raw: mergeStagedRaw(stage1, stage2.rooms, stage2.raw),
+            outline: stage1.outline,
+            bounds: stage1.bounds,
+            degraded: false,
+            stage1: stage1,
+            stage2: stage2,
+            primaryResult: stage1,
+          };
+        }
+        return recognizeFloorplan(opts).then(function (fallbackRes) {
+          if (!fallbackRes || !fallbackRes.ok) {
+            return {
+              ok: false,
+              error:
+                '内部分割失败：' +
+                ((stage2 && stage2.error) || '未知错误'),
+              fallback: 'manual',
+              stage: 'rooms',
+              stage1: stage1,
+              stage2: stage2 || null,
+              fallbackResult: fallbackRes || null,
+            };
+          }
+          return {
+            ok: true,
+            raw: mergeStagedRaw(
+              stage1,
+              Array.isArray(fallbackRes.raw.rooms) ? fallbackRes.raw.rooms : [],
+              fallbackRes.raw
+            ),
+            outline: stage1.outline,
+            bounds: stage1.bounds,
+            degraded: true,
+            stage1: stage1,
+            stage2: stage2 || null,
+            fallbackResult: fallbackRes,
+            primaryResult: stage1,
+          };
+        });
+      });
+    })
+    .catch(function (err) {
+      return {
+        ok: false,
+        error:
+          '两阶段识别失败：' +
+          sanitizeError(err && err.message ? err.message : '未知错误', opts.apiKey),
+        fallback: 'manual',
+        stage: 'unknown',
+        stage1: null,
+        stage2: null,
+      };
+    });
+}
+
 module.exports = {
   recognizeFloorplan,
   recognizeFloorplanDual,
+  recognizeOutline,
+  recognizeRoomsInOutline,
+  recognizeFloorplanStaged,
   extractContent,
   parseJsonContent,
   stripCodeFences,
   buildRequestBody,
+  buildRoomsHint,
   DEFAULT_TIMEOUT_MS,
   PRIMARY_HINT,
   SECONDARY_HINT,
+  OUTLINE_SYSTEM_PROMPT,
+  OUTLINE_HINT,
+  ROOMS_SYSTEM_PROMPT,
 };

@@ -58,6 +58,48 @@ SYSTEM_PROMPT = (
     "看不清的尺寸请降低 confidence，不要臆造。"
 )
 
+OUTLINE_SYSTEM_PROMPT = (
+    "你是平面图外轮廓识别助手。只输出一个 JSON 对象，不输出解释文字、Markdown 或代码块。"
+    "沿图纸最外侧的粗黑实线外墙走一圈，输出这个闭合多边形的所有转角顶点，"
+    "从左下角附近开始按逆时针排列，首尾不重复；坐标原点在轮廓左下角，x 向右、y 向上，单位米，保留 2 位小数。"
+    "房子轮廓通常是 L 形/凹形/带缺角的正交多边形，不是简单矩形；图纸标注的总宽/总深只是最大外接矩形 bounds。"
+    "外接矩形以内、粗黑外墙以外的空白角、凹口、退台必须让多边形真实拐进去，绝不能补成完整矩形；"
+    "门洞、窗洞、室内隔墙、家具、尺寸标注线都不是外轮廓顶点；顶点数宜 4~12 个。"
+    "沿外墙逐段读尺寸链：外墙常有 2~3 级台阶，每一级水平/垂直外墙转角都要单独列为顶点，"
+    "不要跳过中间台阶或把多级台阶合并成一条直线；顶点坐标应尽量等于尺寸链分段累加值。"
+    'JSON 契约：{"confidence":0~1,"outline":[{"x":数字,"y":数字}],'
+    '"bounds":{"width":数字,"depth":数字,"height":数字},"dimensionChain":{"x":[分段米数],"y":[分段米数]}}。'
+    "禁止输出 rooms、cutouts 或解释。"
+)
+OUTLINE_HINT = (
+    "第一步（只做外轮廓）：请仔细沿粗黑外墙走一圈，先忽略室内隔墙、房间名称、家具和尺寸线，"
+    "只输出外墙围成的闭合多边形顶点 outline、最大外接框 bounds 与尺寸链。"
+    "注意右上角、左上角等外墙缺失的凹角以及每一级台阶的起止位置，必须在多边形上逐个真实拐进去，"
+    "不能补成矩形，也不能把多级台阶合并成一级。"
+)
+ROOMS_SYSTEM_PROMPT = (
+    "你是平面图室内分区识别助手。只输出一个 JSON 对象，不输出解释文字、Markdown 或代码块。"
+    "外轮廓多边形已由前一步确定，是唯一真值；不许修改它，也不许在轮廓外生成任何房间。"
+    "坐标原点在轮廓左下角，x 向右、y 向上，单位米，保留 2 位小数。"
+    "每个 room 是轴对齐矩形，必须完全落在已定外轮廓内；轮廓内真实室内应被房间矩形连续覆盖、不留空隙，"
+    "允许相邻房间略微重叠贴合不规则边界；小门廊/玄关/过道默认并入主房间，分区宜 6~10 个；"
+    "不确定用途的室内空间也必须输出矩形且 name 填 \"\"；name 只用简短平实中文，严禁营销化形容词。"
+    'JSON 契约：{"confidence":0~1,"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}]}。'
+    "禁止输出 outline、bounds、cutouts 或解释。"
+)
+
+
+def build_rooms_hint(outline):
+    pts = outline if isinstance(outline, list) else []
+    parts = ["(%.2f,%.2f)" % (float(p.get("x", 0)), float(p.get("y", 0)))
+             for p in pts if isinstance(p, dict)]
+    return (
+        "第二步（只在已定外轮廓内做房间分割）：已确定的真实外墙轮廓：%d 个顶点（逆时针闭合，单位米）：%s → 闭合。"
+        "轮廓外的空白区域全是室外，绝不属于房子。请只输出该轮廓内部的 rooms，所有房间矩形必须完全位于轮廓内。"
+        % (len(parts), " → ".join(parts))
+    )
+
+
 # 内置 golden 9.8×13.4m 原始识别结果夹具（与 utils/floorplan.js DEMO_FLOORPLAN 一致）
 GOLDEN_FLOORPLAN = {
     "confidence": 0.95,
@@ -212,21 +254,23 @@ def extract_json(text):
     raise ValueError("无法解析模型返回的 JSON")
 
 
-def build_payload(data_url, hint, temperature, model):
+def build_payload(data_url, hint, temperature, model, system=None, contract=None):
     user_text = (
         hint
         + "\n请按以下 JSON 结构返回："
-        '{"confidence":0~1,"bounds":{"width":米,"depth":米,"height":米},'
-        '"cutouts":[{"x":0,"y":0,"width":0,"depth":0}],'
-        '"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}],'
-        '"dimensionChain":{"x":[],"y":[]}}。'
-        "坐标原点在左下角，x 向右、y 向上，单位米，禁止输出解释文字。"
+        + (contract or (
+            '{"confidence":0~1,"bounds":{"width":米,"depth":米,"height":米},'
+            '"cutouts":[{"x":0,"y":0,"width":0,"depth":0}],'
+            '"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}],'
+            '"dimensionChain":{"x":[],"y":[]}}。'
+        ))
+        + "坐标原点在左下角，x 向右、y 向上，单位米，禁止输出解释文字。"
     )
     return {
         "model": model or "default",
         "temperature": temperature,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system or SYSTEM_PROMPT},
             {
                 "role": "user",
                 "content": [
@@ -287,7 +331,9 @@ def call_vlm(endpoint, api_key, payload, timeout):
     except ValueError:
         raise RuntimeError("识别服务返回内容不是有效 JSON")
     if isinstance(response, dict) and (
-        isinstance(response.get("rooms"), list) or "room" in response
+        isinstance(response.get("rooms"), list)
+        or "room" in response
+        or isinstance(response.get("outline"), list)
     ) and "choices" not in response and "content" not in response:
         return response
     content = extract_content(response)
@@ -311,13 +357,63 @@ def run_recognition(args):
     image_b64 = base64.b64encode(image_bytes).decode("ascii")
     data_url = "data:%s;base64,%s" % (mime_from_path(image_path), image_b64)
     timeout = args.timeout if args.timeout and args.timeout > 0 else DEFAULT_TIMEOUT
-    primary = call_vlm(
-        endpoint,
-        api_key,
-        build_payload(data_url, PRIMARY_HINT, 0.1, args.model),
-        timeout,
-    )
-    result = {"ok": True, "primary": primary}
+    staged = not args.single
+    if staged:
+        outline_res = call_vlm(
+            endpoint,
+            api_key,
+            build_payload(
+                data_url,
+                OUTLINE_HINT,
+                0.1,
+                args.model,
+                system=OUTLINE_SYSTEM_PROMPT,
+                contract='{"confidence":0~1,"outline":[{"x":0,"y":0}],'
+                         '"bounds":{"width":米,"depth":米,"height":米},'
+                         '"dimensionChain":{"x":[],"y":[]}}。',
+            ),
+            timeout,
+        )
+        outline = outline_res.get("outline") if isinstance(outline_res, dict) else None
+        if not isinstance(outline, list) or len(outline) < 3:
+            raise RuntimeError("外轮廓识别无效：未返回至少 3 个多边形顶点")
+        rooms_res = call_vlm(
+            endpoint,
+            api_key,
+            build_payload(
+                data_url,
+                build_rooms_hint(outline),
+                0.1,
+                args.model,
+                system=ROOMS_SYSTEM_PROMPT,
+                contract='{"confidence":0~1,"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}]}。',
+            ),
+            timeout,
+        )
+        rooms = rooms_res.get("rooms") if isinstance(rooms_res, dict) else None
+        if not isinstance(rooms, list) or not rooms:
+            raise RuntimeError("内部分割失败：未返回房间分区")
+        primary = {
+            "confidence": min(
+                float(outline_res.get("confidence", 0.8)),
+                float(rooms_res.get("confidence", 0.8)),
+            ),
+            "outline": outline,
+            "bounds": outline_res.get("bounds", {}),
+            "rooms": rooms,
+        }
+        if outline_res.get("dimensionChain"):
+            primary["dimensionChain"] = outline_res["dimensionChain"]
+        result = {"ok": True, "staged": True, "stage1": outline_res,
+                  "stage2": rooms_res, "primary": primary}
+    else:
+        primary = call_vlm(
+            endpoint,
+            api_key,
+            build_payload(data_url, PRIMARY_HINT, 0.1, args.model),
+            timeout,
+        )
+        result = {"ok": True, "staged": False, "primary": primary}
     if args.secondary:
         secondary = call_vlm(
             endpoint,
@@ -426,6 +522,11 @@ def build_parser():
     )
     parser.add_argument("--image", help="平面图图片路径（PNG/JPG/WebP 等）")
     parser.add_argument("--out", help="识别结果输出 JSON 路径（缺省打印到 stdout）")
+    parser.add_argument(
+        "--single",
+        action="store_true",
+        help="退回旧单阶段识别（默认两阶段：先定外轮廓多边形，再在轮廓内分割房间）",
+    )
     parser.add_argument(
         "--secondary",
         action="store_true",

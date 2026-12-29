@@ -13,7 +13,10 @@ const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 
-const { recognizeFloorplanDual } = require('../utils/floorplan-recognizer');
+const {
+  recognizeFloorplanDual,
+  recognizeFloorplanStaged,
+} = require('../utils/floorplan-recognizer');
 const {
   normalizeRawFloorplan,
   alignRoomsToBounds,
@@ -27,11 +30,13 @@ const DEFAULT_ENDPOINT =
   'https://furniture-size-helper-79862.app.workbuddy.host/v1/chat/completions?sharecode=DWX3YEMRUJ';
 
 function parseArgs(argv) {
-  const args = { image: '', selfTest: false, dryRun: false, out: '' };
+  const args = { image: '', selfTest: false, dryRun: false, single: false, out: '' };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--self-test') {
       args.selfTest = true;
+    } else if (token === '--single') {
+      args.single = true;
     } else if (token === '--dry-run') {
       args.dryRun = true;
     } else if (token === '--image') {
@@ -175,15 +180,24 @@ async function runEval(args) {
     return;
   }
   const startedAt = Date.now();
-  const result = await recognizeFloorplanDual({
-    imagePath: dataUrl,
-    endpoint: endpoint,
-    skipSecondary: true,
-    timeoutMs: 90000,
-    requestFn: nodeRequestFn,
-  });
+  const staged = args.single !== true;
+  const result = staged
+    ? await recognizeFloorplanStaged({
+        imagePath: dataUrl,
+        endpoint: endpoint,
+        timeoutMs: 120000,
+        requestFn: nodeRequestFn,
+      })
+    : await recognizeFloorplanDual({
+        imagePath: dataUrl,
+        endpoint: endpoint,
+        skipSecondary: true,
+        timeoutMs: 90000,
+        requestFn: nodeRequestFn,
+      });
   const latencyMs = Date.now() - startedAt;
-  if (!result || !result.ok || !result.primary) {
+  const primary = staged ? result && result.raw : result && result.primary;
+  if (!result || !result.ok || !primary) {
     const error = sanitizeText(
       (result && result.error) || '识别失败',
       endpoint
@@ -193,11 +207,25 @@ async function runEval(args) {
       ok: false,
       latency_ms: latencyMs,
       error: error,
+      stage1: result && result.stage1 ? result.stage1.error || 'ok' : null,
+      stage2: result && result.stage2 ? result.stage2.error || 'ok' : null,
     });
     process.exitCode = 1;
     return;
   }
-  const normalized = normalizeRawFloorplan(result.primary);
+  if (staged) {
+    console.log(
+      'staged: stage1=' +
+        (result.stage1 && result.stage1.ok ? 'ok' : 'fail') +
+        ', stage2=' +
+        (result.stage2 && result.stage2.ok ? 'ok' : 'fail') +
+        ', degraded=' +
+        !!result.degraded +
+        ', outline_vertices=' +
+        ((result.outline && result.outline.length) || 0)
+    );
+  }
+  const normalized = normalizeRawFloorplan(primary);
   const alignResult = alignRoomsToBounds(normalized, {});
   const aligned = alignResult.aligned === true;
   const alignedSpec = aligned ? alignResult.spec : normalized;
@@ -272,15 +300,27 @@ async function runEval(args) {
       warnings: validation.warnings,
       metrics: validation.metrics,
     },
-    raw: result.primary,
+    raw: primary,
+    staged: staged
+      ? {
+          degraded: !!result.degraded,
+          stage1_ok: !!(result.stage1 && result.stage1.ok),
+          stage2_ok: !!(result.stage2 && result.stage2.ok),
+          stage1_raw: result.stage1 && result.stage1.raw ? result.stage1.raw : null,
+          stage2_raw: result.stage2 && result.stage2.raw ? result.stage2.raw : null,
+        }
+      : null,
     coverage: {
       gapArea: coverageAfter.gapArea,
       coverage: coverageAfter.coverage,
       cutoutArea: coverageAfter.cutoutArea || 0,
       cutoutBoxes: coverageAfter.cutoutBoxes || [],
+      interiorArea: coverageAfter.totalArea,
+      envelopeArea: coverageAfter.envelopeArea,
     },
     spec: {
       bounds: filled.spec.bounds,
+      outline: filled.spec.outline || [],
       cutouts: filled.spec.cutouts || [],
       rooms: filled.spec.rooms,
     },

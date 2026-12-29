@@ -14,6 +14,7 @@
  */
 const { createSceneSpec, parseConfidence } = require('./scene-spec');
 const { buildWallSegments } = require('./floorplan');
+const outlineLib = require('./floorplan-outline');
 
 const GEOM_EPS = 0.01; // 1cm：尺寸链闭合与越界容差
 const OVERLAP_EPS = 0.005; // 0.5cm：相邻共边允许
@@ -312,9 +313,18 @@ function normalizeDimensionChain(rawChain, width, depth) {
  */
 function normalizeRawFloorplan(raw, options) {
   const src = parseRawInput(raw);
-  const rooms = normalizeRawRooms(src.rooms !== undefined ? src.rooms : src.room);
+  let rooms = normalizeRawRooms(src.rooms !== undefined ? src.rooms : src.room);
   const boundsRaw =
     src.bounds && typeof src.bounds === 'object' ? src.bounds : {};
+  // 阶段 1 得到的外轮廓多边形是第一真值：bounds 与 cutouts 均从它派生
+  const rawOutline =
+    src.outline !== undefined
+      ? src.outline
+      : src.boundary !== undefined
+        ? src.boundary
+        : src.exteriorPolygon;
+  const outlineInfo = rawOutline ? outlineLib.normalizeOutline(rawOutline, boundsRaw) : null;
+  const outlineValid = !!(outlineInfo && outlineInfo.valid);
   let width = toNumber(boundsRaw.width !== undefined ? boundsRaw.width : src.width);
   let depth = toNumber(
     boundsRaw.depth !== undefined
@@ -337,11 +347,25 @@ function normalizeRawFloorplan(raw, options) {
   if (width === null) width = 0;
   if (depth === null) depth = 0;
   if (height === null || height <= 0) height = 2.9;
-  const bounds = {
-    width: round2(width),
-    depth: round2(depth),
-    height: round2(height),
-  };
+  const bounds = outlineValid
+    ? {
+        width: outlineInfo.bounds.width,
+        depth: outlineInfo.bounds.depth,
+        height: outlineInfo.bounds.height,
+      }
+    : {
+        width: round2(width),
+        depth: round2(depth),
+        height: round2(height),
+      };
+  if (outlineValid && (outlineInfo.shiftX !== 0 || outlineInfo.shiftY !== 0)) {
+    rooms = rooms.map(function (room) {
+      return Object.assign({}, room, {
+        x: round2(room.x + outlineInfo.shiftX),
+        y: round2(room.y + outlineInfo.shiftY),
+      });
+    });
+  }
   const walls = normalizeRawWalls(src.walls !== undefined ? src.walls : src.wallSegments, rooms);
   const rawCutouts =
     src.cutouts !== undefined
@@ -349,7 +373,9 @@ function normalizeRawFloorplan(raw, options) {
       : src.exclusions !== undefined
         ? src.exclusions
         : src.notches;
-  const cutouts = normalizeCutouts(rawCutouts, bounds);
+  const cutouts = outlineValid
+    ? outlineLib.outlineToCutouts(outlineInfo.points, bounds)
+    : normalizeCutouts(rawCutouts, bounds);
   const chain = normalizeDimensionChain(
     src.dimensionChain !== undefined
       ? src.dimensionChain
@@ -389,6 +415,7 @@ function normalizeRawFloorplan(raw, options) {
     rooms: rooms,
     walls: walls,
     cutouts: cutouts,
+    outline: outlineValid ? outlineInfo.points : [],
   });
   if (chain) spec.dimensionChain = chain;
   if (src.meta && typeof src.meta === 'object') spec.meta = clone(src.meta);
@@ -399,7 +426,7 @@ function normalizeRawFloorplan(raw, options) {
     );
     spec.furniture = normalized.furniture;
   }
-  let output = reconcileCutouts(spec).spec;
+  let output = reconcileOutline(spec).spec;
   const geometry = validateGeometry(output);
   output.sources.floorplan.status = geometry.valid ? 'validated' : 'needs_review';
   if (options && options.alignBounds === true) {
@@ -534,12 +561,18 @@ function validateGeometry(spec) {
     return sum + room.width * room.depth;
   }, 0);
   const cutouts = normalizeCutouts(spec.cutouts, boundsValid ? bounds : null);
+  const outlineInfo = outlineLib.normalizeOutline(spec.outline, boundsValid ? bounds : null);
+  const outlineValid = outlineInfo.valid;
   if (boundsValid) {
     const boundsArea = bounds.width * bounds.depth;
-    const cutoutArea = cutouts.reduce(function (sum, c) {
-      return sum + rectArea(c);
-    }, 0);
-    const interiorArea = Math.max(0, boundsArea - cutoutArea);
+    const cutoutArea = outlineValid
+      ? Math.max(0, boundsArea - outlineInfo.area)
+      : cutouts.reduce(function (sum, c) {
+          return sum + rectArea(c);
+        }, 0);
+    const interiorArea = outlineValid
+      ? outlineInfo.area
+      : Math.max(0, boundsArea - cutoutArea);
     metrics.areaError = round4(Math.abs(totalRoomArea - interiorArea));
     const diff = totalRoomArea - interiorArea;
     if (diff > AREA_EPS) {
@@ -575,17 +608,34 @@ function validateGeometry(spec) {
       }
     }
     // 房间侵入室外缺角（仅提示，不拦截载入）
-    for (let i = 0; i < cutouts.length; i++) {
+    if (outlineValid) {
       for (let j = 0; j < validRooms.length; j++) {
-        const inter = rectIntersection(validRooms[j], cutouts[i]);
-        if (inter && rectArea(inter) > 0.05) {
+        const room = validRooms[j];
+        const inside = outlineLib.rectPolygonIntersectionArea(room, outlineInfo.points);
+        const outside = rectArea(room) - inside;
+        if (outside > 0.05) {
           warnings.push(
-            'ROOM_IN_CUTOUT: 房间 ' +
-              (validRooms[j].id || '#' + j) +
-              ' 侵入室外缺角 ' +
-              round4(rectArea(inter)) +
-              ' m²'
+            'ROOM_OUTSIDE_OUTLINE: 房间 ' +
+              (room.id || '#' + j) +
+              ' 有 ' +
+              round4(outside) +
+              ' m² 落在外墙轮廓之外'
           );
+        }
+      }
+    } else {
+      for (let i = 0; i < cutouts.length; i++) {
+        for (let j = 0; j < validRooms.length; j++) {
+          const inter = rectIntersection(validRooms[j], cutouts[i]);
+          if (inter && rectArea(inter) > 0.05) {
+            warnings.push(
+              'ROOM_IN_CUTOUT: 房间 ' +
+                (validRooms[j].id || '#' + j) +
+                ' 侵入室外缺角 ' +
+                round4(rectArea(inter)) +
+                ' m²'
+            );
+          }
         }
       }
     }
@@ -1196,6 +1246,60 @@ function reconcileCutouts(spec, options) {
   return { spec: out, removedRooms: removedRooms, clippedRooms: clippedRooms };
 }
 
+/**
+ * reconcileOutline(spec, options)
+ * 轮廓优先的房间裁切：先沿室外多边形把房间裁到真实室内，再同步派生 cutouts
+ * 与墙段。没有有效 outline 时降级为 reconcileCutouts（兼容旧版本数据）。
+ * 纯函数，不修改输入 spec。
+ */
+function reconcileOutline(spec, options) {
+  const out = clone(spec);
+  const bounds = out && out.bounds ? out.bounds : null;
+  const info = outlineLib.normalizeOutline(out && out.outline, bounds);
+  if (!info.valid) {
+    return reconcileCutouts(out, options);
+  }
+  const points = info.points;
+  const rooms = [];
+  let removedRooms = 0;
+  let clippedRooms = 0;
+  const rawRooms = Array.isArray(out.rooms) ? out.rooms : [];
+  for (let i = 0; i < rawRooms.length; i++) {
+    const room = rawRooms[i];
+    const rect = validRect(room);
+    if (!rect) continue;
+    const clipped = outlineLib.clipRectToOutline(rect, points, options);
+    if (!clipped) {
+      removedRooms++;
+      continue;
+    }
+    if (clipped.ratio < 0.999) {
+      rooms.push(Object.assign({}, clone(room), clipped.rect));
+      clippedRooms++;
+    } else {
+      rooms.push(room);
+    }
+  }
+  out.outline = points;
+  out.cutouts = outlineLib.outlineToCutouts(points, bounds);
+  out.rooms = rooms;
+  try {
+    out.walls = buildWallSegments({
+      bounds: bounds,
+      rooms: rooms,
+      openings: out.openings,
+    });
+  } catch (e) {
+    // 墙段重算失败时保留原墙段，不影响分区数据
+  }
+  return {
+    spec: out,
+    removedRooms: removedRooms,
+    clippedRooms: clippedRooms,
+    outline: points,
+  };
+}
+
 function sharedEdgeLength(a, b) {
   const xOverlap = Math.max(
     0,
@@ -1221,7 +1325,7 @@ function edgeDistance(a, b) {
 /**
  * computeCoverage(spec, cell)
  * 统计「室内面积」内未被任何房间覆盖的空隙面积与包围盒，供页面显示与画布标红。
- * bounds 是图纸最大外接矩形，cutouts 是室外缺角，不计入室内空隙。
+ * 有 outline 时以多边形轮廓内的面积为唯一室内基准；否则退回 bounds - cutouts。
  */
 function computeCoverage(spec, cell) {
   const step = toNumber(cell);
@@ -1232,15 +1336,21 @@ function computeCoverage(spec, cell) {
   const envelopeArea = width !== null && depth !== null && width > 0 && depth > 0
     ? round2(width * depth)
     : 0;
-  const cutouts = normalizeCutouts(
-    spec && Array.isArray(spec.cutouts) ? spec.cutouts : [],
-    bounds
-  );
-  const cutoutArea = round2(
-    cutouts.reduce(function (sum, c) {
-      return sum + rectArea(c);
-    }, 0)
-  );
+  const outlineInfo = outlineLib.normalizeOutline(spec && spec.outline, bounds);
+  const outlineValid = outlineInfo.valid;
+  const cutouts = outlineValid
+    ? outlineLib.outlineToCutouts(outlineInfo.points, bounds)
+    : normalizeCutouts(
+        spec && Array.isArray(spec.cutouts) ? spec.cutouts : [],
+        bounds
+      );
+  const cutoutArea = outlineValid
+    ? round2(Math.max(0, envelopeArea - outlineInfo.area))
+    : round2(
+        cutouts.reduce(function (sum, c) {
+          return sum + rectArea(c);
+        }, 0)
+      );
   const totalArea = round2(Math.max(0, envelopeArea - cutoutArea));
   const rooms = spec && Array.isArray(spec.rooms) ? spec.rooms : [];
   const rects = [];
@@ -1266,6 +1376,7 @@ function computeCoverage(spec, cell) {
       cutoutArea: cutoutArea,
       gapBoxes: [],
       cutoutBoxes: cutoutBoxes,
+      outline: outlineValid ? outlineInfo.points : [],
     };
   }
   const nx = Math.max(1, Math.ceil(width / size));
@@ -1273,7 +1384,17 @@ function computeCoverage(spec, cell) {
   const total = nx * ny;
   const covered = new Array(total).fill(0);
   const isCutout = new Array(total).fill(0);
-  for (let c = 0; c < cutouts.length; c++) {
+  if (outlineValid) {
+    const pts = outlineInfo.points;
+    for (let gy = 0; gy < ny; gy++) {
+      const cy = (gy + 0.5) * size;
+      for (let gx = 0; gx < nx; gx++) {
+        const cx = (gx + 0.5) * size;
+        if (!outlineLib.pointInPolygon(cx, cy, pts)) isCutout[gy * nx + gx] = 1;
+      }
+    }
+  }
+  if (!outlineValid) for (let c = 0; c < cutouts.length; c++) {
     const cut = cutouts[c];
     const gx1 = Math.max(0, Math.floor(cut.x / size));
     const gx2 = Math.min(nx - 1, Math.ceil((cut.x + cut.width) / size) - 1);
@@ -1298,7 +1419,9 @@ function computeCoverage(spec, cell) {
     const gy2 = Math.min(ny - 1, Math.ceil((r.y + r.depth) / size) - 1);
     for (let gy = gy1; gy <= gy2; gy++) {
       const row = gy * nx;
-      for (let gx = gx1; gx <= gx2; gx++) covered[row + gx] = 1;
+      for (let gx = gx1; gx <= gx2; gx++) {
+        if (!isCutout[row + gx]) covered[row + gx] = 1;
+      }
     }
   }
   const visited = new Array(total).fill(0);
@@ -1371,6 +1494,7 @@ function computeCoverage(spec, cell) {
     cutoutArea: cutoutArea,
     gapBoxes: gapBoxes,
     cutoutBoxes: cutoutBoxes,
+    outline: outlineValid ? outlineInfo.points : [],
   };
 }
 
@@ -1416,8 +1540,18 @@ function fillFloorplanGaps(spec, options) {
     if (!rect) continue;
     rooms.push(Object.assign({}, r, rect));
   }
-  const cutouts = normalizeCutouts(out.cutouts, bounds);
-  const coverageSource = { bounds: bounds, rooms: rooms, cutouts: cutouts };
+  const outlineInfo = outlineLib.normalizeOutline(out.outline, bounds);
+  const outlineValid = outlineInfo.valid;
+  const outlinePoints = outlineValid ? outlineInfo.points : null;
+  const cutouts = outlineValid
+    ? outlineLib.outlineToCutouts(outlinePoints, bounds)
+    : normalizeCutouts(out.cutouts, bounds);
+  const coverageSource = {
+    bounds: bounds,
+    rooms: rooms,
+    cutouts: cutouts,
+    outline: outlinePoints,
+  };
   if (rooms.length === 0) {
     const emptyCov = computeCoverage(coverageSource, cell);
     return {
@@ -1430,7 +1564,11 @@ function fillFloorplanGaps(spec, options) {
     };
   }
 
+  /** 候选矩形是否越出真实轮廓 / 侵入室外缺角 */
   function unionHitsCutout(rect) {
+    if (outlineValid) {
+      return outlineLib.rectPolygonIntersectionArea(rect, outlinePoints) < rectArea(rect) - 0.02;
+    }
     for (let c = 0; c < cutouts.length; c++) {
       const inter = rectIntersection(rect, cutouts[c]);
       if (inter && rectArea(inter) > 0.02) return true;
@@ -1477,7 +1615,7 @@ function fillFloorplanGaps(spec, options) {
   let addedRooms = 0;
   for (let round = 0; round < maxRounds; round++) {
     const cov = computeCoverage(
-      { bounds: bounds, rooms: rooms, cutouts: cutouts },
+      { bounds: bounds, rooms: rooms, cutouts: cutouts, outline: outlinePoints },
       cell
     );
     if (cov.coverage >= 0.995 || cov.gapBoxes.length === 0) break;
@@ -1508,15 +1646,21 @@ function fillFloorplanGaps(spec, options) {
       for (let u = 0; u < rooms.length; u++) {
         if (rooms[u].id) used[rooms[u].id] = true;
       }
+      let gapRect = gap;
+      if (outlineValid) {
+        const clipped = outlineLib.clipRectToOutline(gap, outlinePoints);
+        if (!clipped) continue;
+        gapRect = clipped.rect;
+      }
       let seq = addedRooms + 1;
       while (used['gap-' + seq]) seq++;
       rooms.push({
         id: 'gap-' + seq,
         name: '',
-        x: gap.x,
-        y: gap.y,
-        width: gap.width,
-        depth: gap.depth,
+        x: gapRect.x,
+        y: gapRect.y,
+        width: gapRect.width,
+        depth: gapRect.depth,
         color: DEFAULT_ROOM_COLORS[rooms.length % DEFAULT_ROOM_COLORS.length],
       });
       addedRooms++;
@@ -1524,7 +1668,7 @@ function fillFloorplanGaps(spec, options) {
   }
 
   const finalCov = computeCoverage(
-    { bounds: bounds, rooms: rooms, cutouts: cutouts },
+    { bounds: bounds, rooms: rooms, cutouts: cutouts, outline: outlinePoints },
     cell
   );
   out.rooms = rooms;
@@ -1576,21 +1720,36 @@ function alignRoomsToBounds(spec, options) {
     return unchanged('外框尺寸无效，未对齐外框');
   }
   const rooms = Array.isArray(spec.rooms) ? spec.rooms : [];
-  const cutouts = normalizeCutouts(spec.cutouts, bounds);
+  const outlineInfo = outlineLib.normalizeOutline(spec.outline, bounds);
+  const outlineValid = outlineInfo.valid;
+  const cutouts = outlineValid
+    ? outlineLib.outlineToCutouts(outlineInfo.points, bounds)
+    : normalizeCutouts(spec.cutouts, bounds);
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
   let validCount = 0;
-  const shapes = rooms.concat(cutouts);
-  for (let i = 0; i < shapes.length; i++) {
-    const rect = validRect(shapes[i]);
-    if (!rect) continue;
-    validCount++;
-    if (rect.x < minX) minX = rect.x;
-    if (rect.y < minY) minY = rect.y;
-    if (rect.x + rect.width > maxX) maxX = rect.x + rect.width;
-    if (rect.y + rect.depth > maxY) maxY = rect.y + rect.depth;
+  if (outlineValid) {
+    // 有外轮廓时，以轮廓外接框作为对齐基准；cutouts 本身是相对 bounds 派生的，
+    // 不能参与包围盒计算，否则永远检测不到轮廓整体缩小/偏移。
+    const ob = outlineLib.polygonBounds(outlineInfo.points);
+    minX = ob.x;
+    minY = ob.y;
+    maxX = ob.x + ob.width;
+    maxY = ob.y + ob.depth;
+    validCount = outlineInfo.points.length;
+  } else {
+    const shapes = rooms.concat(cutouts);
+    for (let i = 0; i < shapes.length; i++) {
+      const rect = validRect(shapes[i]);
+      if (!rect) continue;
+      validCount++;
+      if (rect.x < minX) minX = rect.x;
+      if (rect.y < minY) minY = rect.y;
+      if (rect.x + rect.width > maxX) maxX = rect.x + rect.width;
+      if (rect.y + rect.depth > maxY) maxY = rect.y + rect.depth;
+    }
   }
   if (validCount === 0 || !Array.isArray(rooms) || rooms.length === 0) {
     return unchanged('缺少有效房间，未对齐外框');
@@ -1655,6 +1814,18 @@ function alignRoomsToBounds(spec, options) {
       });
     });
   }
+  if (outlineValid) {
+    out.outline = outlineInfo.points.map(function (p) {
+      return {
+        x: round2((p.x - minX) * ratioX),
+        y: round2((p.y - minY) * ratioY),
+      };
+    });
+    out.cutouts = outlineLib.outlineToCutouts(out.outline, bounds);
+    const reconciled = reconcileOutline(out, options).spec;
+    out.rooms = reconciled.rooms;
+    out.walls = reconciled.walls;
+  }
   try {
     out.walls = buildWallSegments({
       bounds: out.bounds,
@@ -1671,9 +1842,11 @@ function alignRoomsToBounds(spec, options) {
     scaleY: round4(ratioY),
     shiftX: round4(-minX),
     shiftY: round4(-minY),
-    reason: cutouts.length > 0
-      ? '房间与室外缺角整体按外框等比对齐'
-      : '房间整体按外框等比对齐并铺满',
+    reason: outlineValid
+      ? '外墙轮廓与房间整体按外框等比对齐'
+      : cutouts.length > 0
+        ? '房间与室外缺角整体按外框等比对齐'
+        : '房间整体按外框等比对齐并铺满',
   };
 }
 
@@ -1687,4 +1860,5 @@ module.exports = {
   fillFloorplanGaps,
   alignRoomsToBounds,
   reconcileCutouts,
+  reconcileOutline,
 };

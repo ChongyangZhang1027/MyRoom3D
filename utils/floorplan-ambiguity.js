@@ -19,6 +19,7 @@ const {
   validateGeometry,
 } = require('./floorplan-parser');
 const { buildWallSegments } = require('./floorplan');
+const outlineLib = require('./floorplan-outline');
 const { normalizeSceneSpec, parseConfidence } = require('./scene-spec');
 
 const GEOM_EPS = 0.01;
@@ -402,7 +403,10 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
       const y2 = Math.min(bounds.depth, (Number(cut.y) || 0) + (Number(cut.depth) || 0));
       if (x2 > x1 && y2 > y1) cutoutArea += (x2 - x1) * (y2 - y1);
     });
-    const interiorArea = Math.max(0, boundsArea - cutoutArea);
+    const outlineInfo = outlineLib.normalizeOutline(s.outline, bounds);
+    const interiorArea = outlineInfo.valid
+      ? outlineInfo.area
+      : Math.max(0, boundsArea - cutoutArea);
     const diff = totalRoomArea - interiorArea;
     if (diff > AREA_EPS) {
       issues.push(
@@ -476,7 +480,20 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
             (parsed.detail || '有房间画在了缺角区域') +
             '；不拦截载入',
           null,
-          '可在画布点「标缺角」后点选该区域，或直接删除/缩小误识别的房间'
+            '可在画布点「标缺角」后点选该区域，或直接删除/缩小误识别的房间'
+          )
+        );
+      }
+    if (parsed.code === 'ROOM_OUTSIDE_OUTLINE') {
+      issues.push(
+        makeIssue(
+          'ROOM_OUTSIDE_OUTLINE',
+          'warning',
+          '房间越出外墙轮廓：' +
+            (parsed.detail || '有房间画在了轮廓之外') +
+            '；不拦截载入',
+          null,
+          '可拖动轮廓顶点或直接删除/缩小误识别的房间'
         )
       );
     }
@@ -551,6 +568,7 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
     AREA_MISMATCH: true,
     AREA_UNDERCOVERAGE: true,
     ROOM_IN_CUTOUT: true,
+    ROOM_OUTSIDE_OUTLINE: true,
     MISSING_DIMENSION_CHAIN: true,
   };
   geoErrors.forEach(function (entry) {
