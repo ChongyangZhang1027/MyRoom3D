@@ -7,3 +7,4 @@ project.private.config.json
 
 __pycache__/
 *.pyc
+.deploy-server/
