@@ -16,7 +16,11 @@
     </view>
     <view class="inline-actions">
       <view class="ghost-btn" bindtap="onChooseImage">选择图片</view>
-      <button class="primary-btn flex-btn" loading="{{recognizing}}" disabled="{{recognizing}}" bindtap="onRecognize">{{recognizing ? '先定轮廓再分割中...' : '开始识别'}}</button>
+      <button class="primary-btn flex-btn" loading="{{recognizing}}" disabled="{{recognizing}}" bindtap="onRecognize">{{recognizing ? '识别中...' : '开始识别'}}</button>
+    </view>
+    <view wx:if="{{recognizing}}" class="recognize-progress">
+      <text class="recognize-progress-text">{{recognizeStatus}}（已用 {{recognizeElapsed}} 秒）</text>
+      <text class="recognize-cancel" catchtap="onCancelRecognize">取消</text>
     </view>
     <view wx:if="{{recognizeError}}" class="error-note">{{recognizeError}}</view>
     <view class="api-note">识别失败时可使用下方「载入示例户型」或「手动录入」继续，不影响后续修正、校验与保存。</view>

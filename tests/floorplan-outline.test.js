@@ -174,3 +174,99 @@ test('recognizeFloorplanStaged：阶段 1 只定轮廓，阶段 2 只在轮廓�
   const spec = parser.normalizeRawFloorplan(result.raw);
   assert.equal(parser.computeCoverage(spec).gapArea, 0);
 });
+
+test('recognizeFloorplanStaged：504 超时自动换轻量图重试一次并回报进度', async () => {
+  const calls = [];
+  const progress = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (calls.length === 1) {
+      return { statusCode: 504, data: '<html>504 Gateway Time-out</html>' };
+    }
+    if (calls.length === 2) {
+      return makeResponse({
+        confidence: 0.9,
+        outline: L_OUTLINE,
+        bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+      });
+    }
+    return makeResponse({
+      confidence: 0.85,
+      rooms: [
+        { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+        { id: 'top', name: '卧室', x: 0, y: 7.8, width: 8.9, depth: 5.6 },
+      ],
+    });
+  };
+  const result = await recognizer.recognizeFloorplanStaged({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    lightImagePath: 'data:image/jpeg;base64,BBBB',
+    endpoint: 'https://example.test/v1/chat/completions',
+    timeoutMs: 120000,
+    requestFn,
+    onProgress: (p) => progress.push(p.message),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[0].timeout <= 55000, '单次请求须低于托管网关 60s 硬限');
+  assert.ok(calls[1].data.includes('BBBB'), '重试须使用轻量图');
+  assert.equal(progress[0], '步骤 1/2：正在识别外墙轮廓…');
+  assert.match(progress[1], /轻量图重试/);
+  assert.equal(progress[2], '步骤 2/2：轮廓已定，正在分割房间…');
+});
+
+test('recognizeFloorplanStaged：用户取消后不再重试', async () => {
+  const abortSignal = { aborted: false };
+  const calls = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    abortSignal.aborted = true;
+    return { statusCode: 504, data: '504 Gateway Time-out' };
+  };
+  const result = await recognizer.recognizeFloorplanStaged({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    lightImagePath: 'data:image/jpeg;base64,BBBB',
+    endpoint: 'https://example.test/v1/chat/completions',
+    abortSignal,
+    requestFn,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(calls.length, 1);
+  assert.match(result.error, /识别已取消/);
+});
+
+test('recognizeFloorplanStaged：两轮轮廓均超时后降级为单次精简轮廓优先识别', async () => {
+  const calls = [];
+  const progress = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (calls.length < 3) {
+      return { statusCode: 504, data: '504 Gateway Time-out' };
+    }
+    return makeResponse({
+      confidence: 0.7,
+      outline: L_OUTLINE,
+      bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+      rooms: [
+        { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+        { id: 'top', name: '卧室', x: 0, y: 7.8, width: 8.9, depth: 5.6 },
+      ],
+    });
+  };
+  const result = await recognizer.recognizeFloorplanStaged({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    lightImagePath: 'data:image/jpeg;base64,BBBB',
+    endpoint: 'https://example.test/v1/chat/completions',
+    timeoutMs: 120000,
+    requestFn,
+    onProgress: (p) => progress.push(p.message),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.degraded, true);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].data.includes('BBBB'));
+  assert.match(JSON.parse(calls[2].data).messages[0].content, /步骤1先沿粗黑外墙走一圈/);
+  assert.match(progress[2], /单次精简识别/);
+  assert.equal(result.outline.length, 6);
+  assert.equal(result.raw.rooms.length, 2);
+});

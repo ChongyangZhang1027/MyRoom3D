@@ -93,6 +93,16 @@ const ROOMS_SYSTEM_PROMPT =
   '严禁营销化形容词（如"仪式餐厅""宽奢客厅""静谧次卧"）。' +
   'JSON 契约：{"confidence":0~1,"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}]}。' +
   '禁止输出 outline、bounds、cutouts 或解释文字。';
+/* 超时降级用的一次性精简提示词：仍要求先定多边形 outline，再在轮廓内分割 rooms */
+const FAST_SYSTEM_PROMPT =
+  '你是平面图识别助手。只输出JSON，不输出解释。坐标：左下角原点，x右y上，单位米，保留2位小数。' +
+  '步骤1先沿粗黑外墙走一圈，输出闭合多边形 outline（逆时针顶点，4~12个）；图纸总宽/总深是最大外接框 bounds，' +
+  '但外墙外的缺角/凹口必须真实拐进去，不能补成矩形，每一级台阶都要单独列点。' +
+  '步骤2只在 outline 内输出 rooms 矩形，连续铺满不留空隙，允许相邻重叠，禁止越出 outline；' +
+  '小门廊/过道并入相邻主房间，6~10个分区；认不出用途的 name 填""；name只用简短平实中文名，禁营销词。' +
+  'JSON: {"confidence":0~1,"outline":[{"x":0,"y":0}],"bounds":{"width":0,"depth":0,"height":2.9},' +
+  '"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}],"dimensionChain":{"x":[],"y":[]}}';
+const FAST_HINT = '请识别这张平面图，先给外墙多边形 outline，再在轮廓内分割 rooms。';
 function buildRoomsHint(outlineInfo) {
   const points = outlineInfo && outlineInfo.points ? outlineInfo.points : [];
   return (
@@ -202,7 +212,7 @@ function buildRequestBody(imageUrl, opts, hint, temperature) {
     model: opts.model || DEFAULT_MODEL,
     temperature: typeof temperature === 'number' ? temperature : 0.1,
     messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: opts.systemPrompt || SYSTEM_PROMPT },
       {
         role: 'user',
         content: [
@@ -218,6 +228,7 @@ function requestJson(body, opts) {
   return new Promise(function (resolve, reject) {
     let settled = false;
     let timer = null;
+    const abortSignal = opts.abortSignal || null;
     const timeoutMs =
       isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
         ? opts.timeoutMs
@@ -229,11 +240,19 @@ function requestJson(body, opts) {
         clearTimeout(timer);
         timer = null;
       }
+      if (abortSignal && abortSignal.aborted) {
+        reject(new Error('识别已取消'));
+        return;
+      }
       if (err) reject(err);
       else resolve(res);
     }
+    if (abortSignal && abortSignal.aborted) {
+      finish(new Error('识别已取消'));
+      return;
+    }
     timer = setTimeout(function () {
-      finish(new Error('识别请求超时'));
+      finish(new Error('识别请求超时（超过 ' + Math.round(timeoutMs / 1000) + ' 秒）'));
     }, timeoutMs);
 
     const header = { 'Content-Type': 'application/json' };
@@ -281,7 +300,10 @@ function requestJson(body, opts) {
       } else {
         const runtime = getWx();
         if (runtime && typeof runtime.request === 'function') {
-          runtime.request(requestOptions);
+          const task = runtime.request(requestOptions);
+          if (typeof opts.onRequestTask === 'function') {
+            opts.onRequestTask(task);
+          }
         } else {
           finish(new Error('当前环境不支持网络请求'));
         }
@@ -490,6 +512,8 @@ function recognizeFloorplan(options) {
         apiKey: apiKey,
         timeoutMs: timeoutMs,
         requestFn: opts.requestFn,
+        abortSignal: opts.abortSignal,
+        onRequestTask: opts.onRequestTask,
       });
     })
     .then(function (response) {
@@ -656,17 +680,18 @@ function isDirectStageObject(data) {
 function requestStage(imagePath, opts, systemPrompt, userText, temperature) {
   const endpoint = typeof opts.endpoint === 'string' ? opts.endpoint.trim() : '';
   const apiKey = typeof opts.apiKey === 'string' ? opts.apiKey : '';
+  const targetPath = opts.imagePathOverride || imagePath;
   if (!endpoint) {
     return Promise.resolve(
       failure('识别服务暂不可用，请稍后重试或使用示例户型 / 手动录入')
     );
   }
-  if (!imagePath) return Promise.resolve(failure('缺少平面图图片'));
+  if (!targetPath) return Promise.resolve(failure('缺少平面图图片'));
   const timeoutMs =
     isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
       : DEFAULT_TIMEOUT_MS;
-  return readImageAsDataUrl(imagePath)
+  return readImageAsDataUrl(targetPath)
     .then(function (dataUrl) {
       const imageUrl =
         dataUrl ||
@@ -692,6 +717,8 @@ function requestStage(imagePath, opts, systemPrompt, userText, temperature) {
         apiKey: apiKey,
         timeoutMs: timeoutMs,
         requestFn: opts.requestFn,
+        abortSignal: opts.abortSignal,
+        onRequestTask: opts.onRequestTask,
       });
     })
     .then(function (response) {
@@ -840,6 +867,83 @@ function round2(value) {
   return Math.round(value * 100) / 100;
 }
 
+function isTimeoutLike(text) {
+  return /504|超时|timeout|gateway/i.test(String(text || ''));
+}
+
+function notifyProgress(opts, stage, attempt, message) {
+  if (typeof opts.onProgress === 'function') {
+    try {
+      opts.onProgress({
+        stage: stage,
+        attempt: attempt,
+        message: message,
+      });
+    } catch (e) {
+      // 进度回调异常不影响识别主流程
+    }
+  }
+}
+
+/** 单阶段请求：单次不超过 55s（低于托管网关 60s 硬限），超时/504 时用轻量图自动重试一次 */
+function runStageWithRetry(run, opts, stageLabel, firstMessage, retryMessage) {
+  const requested =
+    isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+  const primaryTimeout = Math.min(requested, 55000);
+  notifyProgress(opts, stageLabel, 1, firstMessage);
+  return run({ timeoutMs: primaryTimeout }).then(function (res) {
+    if (res && res.ok) return res;
+    const aborted = opts.abortSignal && opts.abortSignal.aborted;
+    if (aborted || !isTimeoutLike(res && res.error) || !opts.lightImagePath) {
+      return res;
+    }
+    notifyProgress(opts, stageLabel, 2, retryMessage);
+    return run({
+      timeoutMs: Math.min(primaryTimeout, 50000),
+      imagePathOverride: opts.lightImagePath,
+    });
+  });
+}
+
+/** 超时兜底：一次精简请求同时输出 outline 与 rooms，客户端仍以 outline 为第一真值裁切 */
+function recognizeFloorplanFast(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  return recognizeFloorplan(
+    Object.assign({}, opts, {
+      imagePath: opts.lightImagePath || opts.imagePath,
+      systemPrompt: FAST_SYSTEM_PROMPT,
+      hint: FAST_HINT,
+      timeoutMs: Math.min(
+        isFiniteNumber(opts.timeoutMs) && opts.timeoutMs > 0
+          ? opts.timeoutMs
+          : DEFAULT_TIMEOUT_MS,
+        50000
+      ),
+    })
+  ).then(function (res) {
+    if (!res || !res.ok || !res.raw) {
+      return res || failure('精简识别失败');
+    }
+    const info = outlineLib.normalizeOutline(res.raw.outline, res.raw.bounds);
+    if (!info.valid) {
+      return failure('精简识别未给出有效外轮廓', { raw: res.raw });
+    }
+    return {
+      ok: true,
+      stage: 'outline',
+      fast: true,
+      raw: res.raw,
+      outline: info.points,
+      bounds: info.bounds,
+      outlineInfo: info,
+      content: res.content,
+      model: res.model,
+    };
+  });
+}
+
 /**
  * 两阶段识别：先定外轮廓多边形，再只在轮廓内分割房间。
  * 阶段 2 失败时降级为单阶段房间识别，并仍以阶段 1 的轮廓裁掉室外房间。
@@ -848,23 +952,65 @@ function round2(value) {
  */
 function recognizeFloorplanStaged(options) {
   const opts = options && typeof options === 'object' ? options : {};
-  return recognizeOutline(opts)
+  return runStageWithRetry(
+    function (runOpts) {
+      return recognizeOutline(Object.assign({}, opts, runOpts));
+    },
+    opts,
+    'outline',
+    '步骤 1/2：正在识别外墙轮廓…',
+    '步骤 1/2：识别较慢，正在换轻量图重试…'
+  )
     .then(function (stage1) {
       if (!stage1 || !stage1.ok) {
-        return {
-          ok: false,
-          error: (stage1 && stage1.error) || '外轮廓识别失败',
-          fallback: 'manual',
-          stage: 'outline',
-          stage1: stage1 || null,
-          stage2: null,
-        };
+        const aborted = opts.abortSignal && opts.abortSignal.aborted;
+        if (aborted) {
+          return {
+            ok: false,
+            error: '识别已取消',
+            fallback: 'manual',
+            stage: 'outline',
+            stage1: stage1 || null,
+            stage2: null,
+          };
+        }
+        notifyProgress(opts, 'fallback', 1, '轮廓识别超时，正在单次精简识别…');
+        return recognizeFloorplanFast(opts).then(function (fast) {
+          if (fast && fast.ok) {
+            return {
+              ok: true,
+              raw: fast.raw,
+              outline: fast.outline,
+              bounds: fast.bounds,
+              degraded: true,
+              stage1: fast,
+              stage2: null,
+              primaryResult: fast,
+            };
+          }
+          return {
+            ok: false,
+            error: (stage1 && stage1.error) || '外轮廓识别失败',
+            fallback: 'manual',
+            stage: 'outline',
+            stage1: stage1 || null,
+            stage2: null,
+          };
+        });
       }
-      return recognizeRoomsInOutline(
-        Object.assign({}, opts, {
-          outline: stage1.outline,
-          bounds: stage1.bounds,
-        })
+      return runStageWithRetry(
+        function (runOpts) {
+          return recognizeRoomsInOutline(
+            Object.assign({}, opts, runOpts, {
+              outline: stage1.outline,
+              bounds: stage1.bounds,
+            })
+          );
+        },
+        opts,
+        'rooms',
+        '步骤 2/2：轮廓已定，正在分割房间…',
+        '步骤 2/2：分割较慢，正在换轻量图重试…'
       ).then(function (stage2) {
         if (stage2 && stage2.ok) {
           return {
@@ -878,7 +1024,10 @@ function recognizeFloorplanStaged(options) {
             primaryResult: stage1,
           };
         }
-        return recognizeFloorplan(opts).then(function (fallbackRes) {
+        notifyProgress(opts, 'fallback', 1, '轮廓已定，正在降级识别房间…');
+        return recognizeFloorplan(
+          Object.assign({}, opts, { timeoutMs: 45000 })
+        ).then(function (fallbackRes) {
           if (!fallbackRes || !fallbackRes.ok) {
             return {
               ok: false,
@@ -929,6 +1078,7 @@ module.exports = {
   recognizeFloorplanDual,
   recognizeOutline,
   recognizeRoomsInOutline,
+  recognizeFloorplanFast,
   recognizeFloorplanStaged,
   extractContent,
   parseJsonContent,

@@ -143,6 +143,8 @@ Page({
   data: {
     imagePath: '',
     recognizing: false,
+    recognizeStatus: '',
+    recognizeElapsed: 0,
     recognizeError: '',
     rooms: [],
     selectedRoomId: null,
@@ -230,11 +232,17 @@ Page({
     function picked(path) {
       if (!path) return;
       function apply(finalPath) {
+        const chosen = finalPath || path;
         self.underlayImage = null;
         self.underlayImageSrc = '';
         self.underlayReady = false;
-        self.setData({ imagePath: finalPath || path, recognizeError: '' });
+        self.lightImagePath = chosen;
+        self.setData({ imagePath: chosen, recognizeError: '' });
         if (self.data.showUnderlay) self.loadUnderlayImage();
+        // 为超时自动重试预生成轻量图（640px/q40），避免二次压缩等待
+        compressAndApply(chosen, 40, 640, function (lightPath) {
+          self.lightImagePath = lightPath || chosen;
+        });
       }
       if (typeof wx.compressImage !== 'function') {
         apply(path);
@@ -344,12 +352,15 @@ Page({
 
   onRecognize: function () {
     const self = this;
-    function failureMessage(errorText) {
+    function failureMessage(errorText, stageText) {
       const text = String(errorText || '');
-      if (/504|网关超时|超时/.test(text)) {
+      const stage = stageText ? '（' + stageText.replace(/…$/, '') + '）' : '';
+      if (/识别已取消/.test(text)) return '已取消识别';
+      if (/504|网关超时|超时|timeout/i.test(text)) {
         return (
-          SERVICE_UNAVAILABLE_MESSAGE +
-          '（图片较大或识别耗时较长，请重试或换一张更清晰的平面图）'
+          '识别接口超时' + stage +
+          '：单次请求上限 60 秒，服务繁忙时可能触发；已自动尝试轻量图重试。' +
+          '请稍后再试，或点「载入示例户型 / 手动录入」继续。'
         );
       }
       if (/网络/.test(text)) {
@@ -361,26 +372,57 @@ Page({
       if (/402|Insufficient Balance|余额|额度/i.test(text)) {
         return '识别服务额度不足，暂时无法识别，可使用「载入示例户型」或手动录入继续';
       }
-      return SERVICE_UNAVAILABLE_MESSAGE;
+      return SERVICE_UNAVAILABLE_MESSAGE + stage;
+    }
+    function finishRecognize() {
+      if (self.recognizeTimer !== null) {
+        clearInterval(self.recognizeTimer);
+        self.recognizeTimer = null;
+      }
+      self.abortSignal = null;
+      self.recognizeRequestTask = null;
+      self.setData({ recognizing: false, recognizeStatus: '' });
     }
     if (!this.data.imagePath) {
       this.showToast('请先选择平面图图片');
       return;
     }
     if (this.data.recognizing) return;
-    this.setData({ recognizing: true, recognizeError: '' });
+    const abortSignal = { aborted: false };
+    this.abortSignal = abortSignal;
+    this.recognizeStartedAt = Date.now();
+    this.recognizeTimer = setInterval(function () {
+      self.setData({
+        recognizeElapsed: Math.floor((Date.now() - self.recognizeStartedAt) / 1000),
+      });
+    }, 1000);
+    this.setData({
+      recognizing: true,
+      recognizeStatus: '步骤 1/2：正在识别外墙轮廓…',
+      recognizeElapsed: 0,
+      recognizeError: '',
+    });
     recognizeFloorplanStaged({
       imagePath: this.data.imagePath,
+      lightImagePath: this.lightImagePath || this.data.imagePath,
       endpoint: getRecognizeEndpoint(),
       model: APP_CONFIG.recognizeModel,
-      timeoutMs: 120000,
+      timeoutMs: 55000,
+      abortSignal: abortSignal,
+      onRequestTask: function (task) {
+        self.recognizeRequestTask = task;
+      },
+      onProgress: function (progress) {
+        if (progress && progress.message) {
+          self.setData({ recognizeStatus: progress.message });
+        }
+      },
     })
       .then(function (res) {
+        const stageText = self.data.recognizeStatus;
+        finishRecognize();
         if (!res || !res.ok || !res.raw) {
-          self.setData({
-            recognizing: false,
-            recognizeError: failureMessage(res && res.error),
-          });
+          self.setData({ recognizeError: failureMessage(res && res.error, stageText) });
           self.showToast('识别失败，已降级为手动录入');
           return;
         }
@@ -396,7 +438,6 @@ Page({
         self.currentVersionId = null;
         self.currentVersionName = '';
         self.setData({
-          recognizing: false,
           selectedRoomId: null,
           currentVersionName: '',
         });
@@ -417,12 +458,24 @@ Page({
         );
       })
       .catch(function (err) {
+        const stageText = self.data.recognizeStatus;
+        finishRecognize();
         self.setData({
-          recognizing: false,
-          recognizeError: failureMessage(err && err.message),
+          recognizeError: failureMessage(err && err.message, stageText),
         });
         self.showToast('识别失败，已降级为手动录入');
       });
+  },
+
+  onCancelRecognize: function () {
+    if (!this.data.recognizing) return;
+    if (this.abortSignal) this.abortSignal.aborted = true;
+    if (this.recognizeRequestTask && typeof this.recognizeRequestTask.abort === 'function') {
+      try {
+        this.recognizeRequestTask.abort();
+      } catch (e) {}
+    }
+    this.setData({ recognizeError: '已取消识别' });
   },
 
   /* ------------------------- 示例 / 手动 / 版本 ------------------------- */
