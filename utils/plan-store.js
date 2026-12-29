@@ -46,6 +46,8 @@ function savePlan(plan) {
     name: plan.name || ('摆放方案 ' + all.length + 1),
     room: plan.room,
     items: plan.items,
+    anchors: Array.isArray(plan.anchors) ? plan.anchors : [],
+    photoPalette: plan.photoPalette || null,
     summary: plan.summary || '',
     createdAt: plan.createdAt || now,
     updatedAt: now,

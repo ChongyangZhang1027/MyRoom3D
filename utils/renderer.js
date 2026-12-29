@@ -196,7 +196,12 @@ function createRenderer(canvas, ctx, width, height) {
     const D = room.depth;
     const H = room.height;
     const floor = [project(0, 0, 0), project(W, 0, 0), project(W, D, 0), project(0, D, 0)];
-    fillPoly(floor, r.mode === 'top' ? '#f8f2e8' : '#f3eadb', '#d6c6ae', 1.4);
+    fillPoly(
+      floor,
+      scene.floorColor || (r.mode === 'top' ? '#f8f2e8' : '#f3eadb'),
+      '#d6c6ae',
+      1.4
+    );
 
     // 网格：0.5m 细线，1m 主线
     const step = r.scale > 55 ? 0.5 : 1.0;
@@ -248,7 +253,7 @@ function createRenderer(canvas, ctx, width, height) {
         project(b[0], b[1], H),
         project(a[0], a[1], H),
       ];
-      fillPoly(quad, wall.shade, '#cbbba3', 1.2);
+      fillPoly(quad, scene.wallColor && i === 0 ? scene.wallColor : (scene.innerWallColor && i === 1 ? scene.innerWallColor : wall.shade), '#cbbba3', 1.2);
       const base1 = project(a[0], a[1], 0.08);
       const base2 = project(b[0], b[1], 0.08);
       ctx.beginPath();
@@ -423,9 +428,14 @@ function createRenderer(canvas, ctx, width, height) {
         project(seg.x1, seg.y1, h),
       ];
       if (seg.exterior) {
-        fillPoly(quad, '#f5efe4', 'rgba(120,105,88,0.55)', 1);
+        fillPoly(quad, scene.wallColor || '#f5efe4', 'rgba(120,105,88,0.55)', 1);
       } else {
-        fillPoly(quad, 'rgba(226,216,200,0.72)', 'rgba(140,124,104,0.45)', 0.8);
+        fillPoly(
+          quad,
+          scene.innerWallColor ? colorWithAlpha(scene.innerWallColor, 0.72) : 'rgba(226,216,200,0.72)',
+          'rgba(140,124,104,0.45)',
+          0.8
+        );
       }
     }
   }
@@ -548,6 +558,91 @@ function createRenderer(canvas, ctx, width, height) {
     }
   }
 
+  function drawPhotoAnchors(scene) {
+    if (!scene || (!scene.anchors && !scene.anchorDraft)) return;
+    const ctx = r.ctx;
+    const anchors = Array.isArray(scene.anchors) ? scene.anchors.slice() : [];
+    if (scene.anchorDraft) {
+      anchors.push(Object.assign({ draft: true }, scene.anchorDraft));
+    }
+    const images = scene.anchorImages || {};
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i];
+      if (!a) continue;
+      const active = a.draft || scene.activeAnchorId === a.id;
+      const fov = (Number(a.fovDeg) || 65) * Math.PI / 180;
+      const yaw = Number(a.yaw) || 0;
+      const rayLen = active ? 3.4 : 2.6;
+      const ground = project(a.x, a.y, 0.02);
+      const eye = project(a.x, a.y, Number(a.z) || 1.5);
+      const left = project(
+        a.x + rayLen * Math.cos(yaw + fov / 2),
+        a.y + rayLen * Math.sin(yaw + fov / 2),
+        0.02
+      );
+      const right = project(
+        a.x + rayLen * Math.cos(yaw - fov / 2),
+        a.y + rayLen * Math.sin(yaw - fov / 2),
+        0.02
+      );
+      fillPoly(
+        [ground, left, right],
+        active ? 'rgba(37,99,235,0.20)' : 'rgba(16,185,129,0.13)',
+        active ? '#2563eb' : '#059669',
+        1
+      );
+
+      const tip = project(a.x + 1.2 * Math.cos(yaw), a.y + 1.2 * Math.sin(yaw), 0.02);
+      ctx.beginPath();
+      ctx.moveTo(eye.x, eye.y);
+      ctx.lineTo(tip.x, tip.y);
+      ctx.strokeStyle = active ? '#2563eb' : '#059669';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      if (a.target) {
+        const targetPt = project(a.target.x, a.target.y, 0.02);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(ground.x, ground.y);
+        ctx.lineTo(targetPt.x, targetPt.y);
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      ctx.arc(eye.x, eye.y, active ? 6 : 5, 0, Math.PI * 2);
+      ctx.fillStyle = active ? '#2563eb' : '#059669';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      const label = (a.draft ? '新机位' : '机位' + (i + 1)) +
+        (a.imagePath ? ' · 已绑照片' : ' · 待上传');
+      drawPill(eye.x + 8, eye.y - 14, label, active ? '#2563eb' : '#059669');
+
+      const img = a.id && images[a.id];
+      if (img) {
+        try {
+          const tw = 46, th = 34;
+          const tx = eye.x - tw / 2, ty = eye.y - 54;
+          ctx.fillStyle = 'rgba(255,255,255,0.95)';
+          ctx.fillRect(tx - 2, ty - 2, tw + 4, th + 4);
+          ctx.drawImage(img, tx, ty, tw, th);
+          ctx.strokeStyle = active ? '#2563eb' : '#059669';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(tx - 2, ty - 2, tw + 4, th + 4);
+        } catch (e) {
+          // 图片未就绪时忽略缩略图
+        }
+      }
+    }
+  }
+
   function render(scene) {
     if (!r.ctx) return;
     const ctx = r.ctx;
@@ -571,6 +666,7 @@ function createRenderer(canvas, ctx, width, height) {
       drawFloorplanScene(fpScene, fp);
       drawFurniture(fpScene);
       drawOverlays(fpScene);
+      drawPhotoAnchors(fpScene);
       drawRoomDimensions(fpScene);
       return;
     }
@@ -588,6 +684,7 @@ function createRenderer(canvas, ctx, width, height) {
     drawFloorAndWalls(scene);
     drawFurniture(scene);
     drawOverlays(scene);
+    drawPhotoAnchors(scene);
     drawRoomDimensions(scene);
   }
 

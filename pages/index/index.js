@@ -7,6 +7,16 @@ const { loadModel, createFallbackMesh } = require('../../utils/glb-loader');
 const planStore = require('../../utils/plan-store');
 const { isPlacementValid, resolvePlacement, findFreeSpot } = require('../../utils/placement-guard');
 const { toFloorplan } = require('../../utils/scene-spec');
+const { recognizePhotoItems } = require('../../utils/photo-recognizer');
+const {
+  normalizeAnchor,
+  normalizePalette,
+  yawFromPoints,
+  buildPhotoItems,
+  applyPaletteToFloorplan,
+  wallColorsFromPalette,
+} = require('../../utils/photo-anchors');
+const { APP_CONFIG, getRecognizeEndpoint } = require('../../utils/app-config');
 
 const DEMO = getDemoFloorplan();
 
@@ -80,7 +90,17 @@ Page({
     panelTab: 'furniture',
     panelCollapsed: false,
     floorplanName: DEMO.name,
-    appBuildTag: 'v7-panel-rotate',
+    appBuildTag: 'v12.2-photo-anchor',
+    anchorMode: '',
+    anchorDraft: null,
+    anchors: [],
+    photoViewId: '',
+    photoViewAnchor: null,
+    photoRecognizing: false,
+    photoStatus: '',
+    photoElapsed: 0,
+    photoError: '',
+    photoPaletteEnabled: true,
     selectedId: null,
     selectedItem: null,
     hasIssues: false,
@@ -105,6 +125,15 @@ Page({
     this.lastPinch = null;
     this.canvasLeft = 0;
     this.canvasTop = 0;
+    this.anchors = [];
+    this.anchorDraft = null;
+    this.directionDrag = false;
+    this.photoPalette = null;
+    this.photoAbortSignal = null;
+    this.photoRequestTask = null;
+    this.photoTimer = null;
+    this.photoStartedAt = 0;
+    this.anchorImages = {};
     this.lastStatusSig = '';
     this.refreshSaved();
     if (options && options.planId) {
@@ -117,10 +146,10 @@ Page({
     }
     // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
     if (this.applyActiveFloorplan()) {
-      this.setData({ appBuildTag: 'v7-panel-rotate' });
+      this.setData({ appBuildTag: 'v12.2-photo-anchor' });
     } else if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
-      this.setData({ appBuildTag: 'v7-panel-rotate' });
+      this.setData({ appBuildTag: 'v12.2-photo-anchor' });
     } else {
       this.room = { width: 4.2, depth: 3.6, height: 2.8 };
       this.items = [];
@@ -148,7 +177,7 @@ Page({
         typeof wx.getWindowInfo === 'function')
     ) {
       this.loadDemoFloorplan();
-      this.setData({ appBuildTag: 'v7-panel-rotate' });
+      this.setData({ appBuildTag: 'v12.2-photo-anchor' });
     }
   },
 
@@ -210,7 +239,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: loaded.data.name || fp.name || '修正平面图',
-      appBuildTag: 'v7-panel-rotate',
+      appBuildTag: 'v12.2-photo-anchor',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -240,7 +269,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: demo.name,
-      appBuildTag: 'v7-panel-rotate',
+      appBuildTag: 'v12.2-photo-anchor',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -363,8 +392,17 @@ Page({
       }
     }
     this.selectedId = null;
+    this.anchors = (plan.anchors || []).map(function (a) { return normalizeAnchor(a); });
+    this.photoPalette = plan.photoPalette ? normalizePalette(plan.photoPalette) : null;
+    this.anchorDraft = null;
+    this.anchorImages = {};
     this.setData({
       floorplanName: '',
+      anchors: this.anchors.map(this.anchorListItemView.bind(this)),
+      photoViewId: '',
+      photoViewAnchor: null,
+      anchorMode: '',
+      anchorDraft: null,
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -430,6 +468,9 @@ Page({
         selectedItem: selected,
       });
     }
+    const wallTone = this.photoPaletteEnabled && this.photoPalette
+      ? wallColorsFromPalette(this.photoPalette)
+      : {};
     this.renderer.render({
       room: this.room,
       floorplan: this.floorplan,
@@ -437,6 +478,12 @@ Page({
       meshes: this.meshes,
       selectedId: this.selectedId,
       itemStatus: placement.itemStatus,
+      anchors: this.anchors,
+      anchorDraft: this.anchorDraft,
+      activeAnchorId: this.data.photoViewId || '',
+      anchorImages: this.anchorImages,
+      wallColor: wallTone.wallColor,
+      innerWallColor: wallTone.innerWallColor,
     });
   },
 
@@ -468,6 +515,23 @@ Page({
     const pos = this.getTouchPos(e, 0);
     if (!pos) return;
     const world = this.renderer.screenToWorld(pos.x, pos.y);
+    if (this.data.anchorMode === 'pick') {
+      const cx = Math.max(0.2, Math.min(this.room.width - 0.2, world.x));
+      const cy = Math.max(0.2, Math.min(this.room.depth - 0.2, world.y));
+      this.anchorDraft = normalizeAnchor({ x: cx, y: cy, z: 1.5, yaw: 0 });
+      this.setData({
+        anchorDraft: this.anchorDraftView(),
+        anchorMode: 'direction',
+        photoError: '',
+      });
+      this.redraw();
+      return;
+    }
+    if (this.data.anchorMode === 'direction' && this.anchorDraft) {
+      this.directionDrag = true;
+      this.updateAnchorDirection(world);
+      return;
+    }
     let hit = null;
     for (let i = this.items.length - 1; i >= 0; i--) {
       const it = this.items[i];
@@ -510,6 +574,10 @@ Page({
     }
     const pos = this.getTouchPos(e, 0);
     if (!pos) return;
+    if (this.data.anchorMode === 'direction' && this.directionDrag && this.anchorDraft) {
+      this.updateAnchorDirection(this.renderer.screenToWorld(pos.x, pos.y));
+      return;
+    }
     if (this.dragItem) {
       const world = this.renderer.screenToWorld(pos.x, pos.y);
       const targetX = Math.max(-1.5, Math.min(this.room.width + 1.5, world.x + this.dragOffset.x));
@@ -540,6 +608,7 @@ Page({
       this.dragItem = null;
       this.panStart = null;
       this.lastPinch = null;
+      this.directionDrag = false;
     } else if (e.touches.length < 2) {
       this.lastPinch = null;
     }
@@ -899,6 +968,8 @@ Page({
       name: name,
       room: this.room,
       items: this.items,
+      anchors: this.anchors,
+      photoPalette: this.photoPalette,
       summary: summary,
     });
     if (res.error) {
@@ -929,5 +1000,364 @@ Page({
 
   onSharePlan: function () {
     wx.showToast({ title: '点击右上角「···」转发分享', icon: 'none', duration: 2200 });
+  },
+
+  /* ---------------------------------------------------------------- */
+  /* 机位照片贴图：标定机位 → 画镜头朝向 → 上传实景 → 识别物品并落位      */
+  /* ---------------------------------------------------------------- */
+
+  anchorDraftView: function () {
+    const a = this.anchorDraft;
+    if (!a) return null;
+    return {
+      id: a.id,
+      x: a.x,
+      y: a.y,
+      z: a.z,
+      yawDeg: Math.round(a.yaw * 180 / Math.PI),
+      hasPhoto: !!a.imagePath,
+      imagePath: a.imagePath || '',
+      photoWidth: a.photoWidth || 0,
+      photoHeight: a.photoHeight || 0,
+      items: (a.items || []).map(function (it) {
+        const b = Array.isArray(it.bbox) ? it.bbox : [0, 0, 0, 0];
+        return {
+          label: it.label || it.name || '',
+          left: (b[0] * 100).toFixed(2),
+          top: (b[1] * 100).toFixed(2),
+          w: ((b[2] - b[0]) * 100).toFixed(2),
+          h: ((b[3] - b[1]) * 100).toFixed(2),
+        };
+      }),
+      palette: a.palette || null,
+      target: a.target || null,
+    };
+  },
+
+  anchorListItemView: function (a) {
+    return {
+      id: a.id,
+      x: a.x,
+      y: a.y,
+      yawDeg: Math.round((a.yaw || 0) * 180 / Math.PI),
+      hasPhoto: !!a.imagePath,
+      imagePath: a.imagePath || '',
+      itemCount: (a.items || []).length,
+    };
+  },
+
+  anchorPhotoView: function (a) {
+    if (!a || !a.imagePath) return null;
+    const boxes = (a.items || []).map(function (it) {
+      const dims = getItemDimensions(it) || {};
+      const b = Array.isArray(it.bbox) ? it.bbox : [0, 0, 0, 0];
+      return {
+        id: it.id,
+        label: it.name || '',
+        left: (b[0] * 100).toFixed(2),
+        top: (b[1] * 100).toFixed(2),
+        w: ((b[2] - b[0]) * 100).toFixed(2),
+        h: ((b[3] - b[1]) * 100).toFixed(2),
+        sizeText: dims.width ? formatSize(dims.width) + '×' + formatSize(dims.depth) + 'm' : '',
+      };
+    });
+    return { id: a.id, imagePath: a.imagePath, items: boxes };
+  },
+
+  updateAnchorDirection: function (world) {
+    if (!this.anchorDraft || !world) return;
+    const draft = normalizeAnchor(Object.assign({}, this.anchorDraft, {
+      target: { x: world.x, y: world.y },
+    }));
+    draft.yaw = yawFromPoints(draft, world);
+    this.anchorDraft = draft;
+    this.setData({ anchorDraft: this.anchorDraftView() });
+    this.redraw();
+  },
+
+  onStartAnchor: function () {
+    this.stopPhotoTimer();
+    this.anchorDraft = null;
+    this.setData({
+      anchorMode: 'pick',
+      anchorDraft: null,
+      photoViewId: '',
+      photoViewAnchor: null,
+      photoError: '',
+      photoStatus: '',
+    });
+    this.redraw();
+  },
+
+  onCancelAnchor: function () {
+    this.stopPhotoTimer();
+    if (this.photoAbortSignal) this.photoAbortSignal.aborted = true;
+    this.photoAbortSignal = null;
+    this.directionDrag = false;
+    this.anchorDraft = null;
+    this.setData({
+      anchorMode: '',
+      anchorDraft: null,
+      photoRecognizing: false,
+      photoStatus: '',
+      photoError: '',
+    });
+    this.redraw();
+  },
+
+  onChooseAnchorPhoto: function () {
+    const self = this;
+    if (!this.anchorDraft) {
+      this.showToast('请先点击画布标定机位');
+      return;
+    }
+    if (typeof wx === 'undefined' || !wx) {
+      this.showToast('当前环境不支持选择照片');
+      return;
+    }
+    function apply(path, width, height) {
+      if (!path) return;
+      self.anchorDraft.imagePath = path;
+      self.anchorDraft.photoWidth = width || 800;
+      self.anchorDraft.photoHeight = height || 600;
+      self.anchorDraft.items = [];
+      self.anchorDraft.palette = null;
+      self.setData({
+        anchorDraft: self.anchorDraftView(),
+        photoError: '',
+        photoStatus: '照片已就绪，点「识别已有家具」提取沙发、茶几等物品',
+      });
+      self.loadAnchorImage(self.anchorDraft);
+    }
+    function compress(path) {
+      if (typeof wx.getImageInfo !== 'function') {
+        apply(path, 800, 600);
+        return;
+      }
+      wx.getImageInfo({
+        src: path,
+        success: function (info) {
+          const w = info.width || 800;
+          const h = info.height || 600;
+          const side = Math.max(w, h);
+          if (side <= 900 || typeof wx.compressImage !== 'function') {
+            apply(path, w, h);
+            return;
+          }
+          const ratio = 900 / side;
+          wx.compressImage({
+            src: path,
+            quality: 55,
+            compressedWidth: Math.round(w * ratio),
+            compressedHeight: Math.round(h * ratio),
+            success: function (res) {
+              const out = res && res.tempFilePath ? res.tempFilePath : path;
+              if (out === path) {
+                apply(path, w, h);
+                return;
+              }
+              wx.getImageInfo({
+                src: out,
+                success: function (i2) { apply(out, i2.width || w, i2.height || h); },
+                fail: function () { apply(out, Math.round(w * ratio), Math.round(h * ratio)); },
+              });
+            },
+            fail: function () { apply(path, w, h); },
+          });
+        },
+        fail: function () { apply(path, 800, 600); },
+      });
+    }
+    if (typeof wx.chooseMedia === 'function') {
+      wx.chooseMedia({
+        count: 1,
+        mediaType: ['image'],
+        sourceType: ['album', 'camera'],
+        success: function (res) {
+          const file = res && res.tempFiles && res.tempFiles[0];
+          compress(file && (file.tempFilePath || file.path));
+        },
+        fail: function () {},
+      });
+    } else if (typeof wx.chooseImage === 'function') {
+      wx.chooseImage({
+        count: 1,
+        sizeType: ['compressed'],
+        sourceType: ['album', 'camera'],
+        success: function (res) {
+          compress(res && res.tempFilePaths && res.tempFilePaths[0]);
+        },
+        fail: function () {},
+      });
+    } else {
+      this.showToast('当前环境不支持拍照/选图');
+    }
+  },
+
+  loadAnchorImage: function (anchor) {
+    if (!anchor || !anchor.imagePath || typeof wx === 'undefined' || typeof wx.createImage !== 'function') return;
+    const id = anchor.id;
+    const path = anchor.imagePath;
+    const img = wx.createImage();
+    img.onload = function () {
+      if (!this.anchorImages) return;
+      this.anchorImages[id] = img;
+      this.redraw();
+    }.bind(this);
+    img.onerror = function () {};
+    img.src = path;
+  },
+
+  stopPhotoTimer: function () {
+    if (this.photoTimer !== null) {
+      clearInterval(this.photoTimer);
+      this.photoTimer = null;
+    }
+  },
+
+  onCancelPhotoRecognize: function () {
+    if (!this.data.photoRecognizing) return;
+    if (this.photoAbortSignal) this.photoAbortSignal.aborted = true;
+    if (this.photoRequestTask && typeof this.photoRequestTask.abort === 'function') {
+      try { this.photoRequestTask.abort(); } catch (e) {}
+    }
+    this.stopPhotoTimer();
+    this.setData({ photoRecognizing: false, photoStatus: '', photoError: '已取消照片识别' });
+  },
+
+  onRecognizePhoto: function () {
+    const self = this;
+    const draft = this.anchorDraft;
+    if (!draft || !draft.imagePath) {
+      this.showToast('请先上传该机位的照片');
+      return;
+    }
+    if (this.data.photoRecognizing) return;
+    const abortSignal = { aborted: false };
+    this.photoAbortSignal = abortSignal;
+    this.photoStartedAt = Date.now();
+    this.stopPhotoTimer();
+    this.photoTimer = setInterval(function () {
+      self.setData({ photoElapsed: Math.floor((Date.now() - self.photoStartedAt) / 1000) });
+    }, 1000);
+    this.setData({
+      photoRecognizing: true,
+      photoStatus: '已提交照片识别任务，正在提取家具与配色…',
+      photoElapsed: 0,
+      photoError: '',
+    });
+    recognizePhotoItems({
+      imagePath: draft.imagePath,
+      endpoint: getRecognizeEndpoint(),
+      model: APP_CONFIG.recognizeModel,
+      totalTimeoutMs: 240000,
+      abortSignal: abortSignal,
+      onRequestTask: function (task) { self.photoRequestTask = task; },
+      onProgress: function (p) {
+        if (p && p.message) self.setData({ photoStatus: p.message });
+      },
+    }).then(function (res) {
+      self.stopPhotoTimer();
+      self.photoAbortSignal = null;
+      self.photoRequestTask = null;
+      self.setData({ photoRecognizing: false, photoStatus: '' });
+      if (!res || !res.ok) {
+        self.setData({ photoError: (res && res.error) || '照片识别失败，可重试或手动在实景图上框选' });
+        return;
+      }
+      draft.items = res.items;
+      draft.palette = res.palette;
+      self.setData({
+        anchorDraft: self.anchorDraftView(),
+        photoError: '',
+      });
+      wx.showToast({ title: '识别到 ' + res.items.length + ' 件家具', icon: 'none' });
+    });
+  },
+
+  onCommitAnchor: function () {
+    const draft = this.anchorDraft;
+    if (!draft || !draft.imagePath) {
+      this.showToast('请先上传该机位的照片');
+      return;
+    }
+    const built = buildPhotoItems(draft, draft.items || [], this.items, this.room, this.floorplan);
+    for (let i = 0; i < built.items.length; i++) {
+      this.items.push(built.items[i]);
+    }
+    draft.items = built.items;
+    const anchor = normalizeAnchor(draft);
+    this.anchors.push(anchor);
+    this.loadAnchorImage(anchor);
+
+    let paletteApplied = false;
+    if (this.data.photoPaletteEnabled && anchor.palette) {
+      this.photoPalette = anchor.palette;
+      if (this.floorplan) {
+        this.floorplan = applyPaletteToFloorplan(this.floorplan, anchor.palette);
+      }
+      paletteApplied = true;
+    }
+
+    this.anchorDraft = null;
+    this.setData({
+      anchorMode: '',
+      anchorDraft: null,
+      anchors: this.anchors.map(this.anchorListItemView.bind(this)),
+      photoStatus: '',
+      photoError: '',
+    });
+    this.redraw();
+    const msg = '机位已保存 · 落位 ' + built.items.length + ' 件家具' +
+      (built.skipped.length ? ' · ' + built.skipped.length + ' 件无空间跳过' : '') +
+      (paletteApplied ? ' · 配色已同步' : '');
+    wx.showToast({ title: msg, icon: 'none', duration: 2600 });
+  },
+
+  onDeleteAnchor: function (e) {
+    const id = e.currentTarget.dataset.id;
+    this.anchors = this.anchors.filter(function (a) { return a.id !== id; });
+    delete this.anchorImages[id];
+    if (this.data.photoViewId === id) {
+      this.setData({ photoViewId: '', photoViewAnchor: null });
+    }
+    this.setData({ anchors: this.anchors.map(this.anchorListItemView.bind(this)) });
+    this.redraw();
+  },
+
+  onOpenPhotoView: function (e) {
+    const id = e.currentTarget.dataset.id;
+    let found = null;
+    for (let i = 0; i < this.anchors.length; i++) {
+      if (this.anchors[i].id === id) { found = this.anchors[i]; break; }
+    }
+    if (!found || !found.imagePath) {
+      this.showToast('该机位还没有绑定照片');
+      return;
+    }
+    this.setData({
+      photoViewId: id,
+      photoViewAnchor: this.anchorPhotoView(found),
+    });
+    this.redraw();
+  },
+
+  onClosePhotoView: function () {
+    this.setData({ photoViewId: '', photoViewAnchor: null });
+    this.redraw();
+  },
+
+  onTogglePhotoPalette: function (e) {
+    const enabled = !!(e && e.detail && e.detail.value);
+    this.setData({ photoPaletteEnabled: enabled });
+    this.redraw();
+  },
+
+  onPhotoBoxTap: function (e) {
+    const id = e.currentTarget.dataset.id;
+    if (!id) return;
+    this.selectedId = id;
+    this.setData({ selectedId: id, photoViewId: '', photoViewAnchor: null });
+    this.redraw();
   },
 });

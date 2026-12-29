@@ -35,7 +35,24 @@
       <view class="tool-btn" bindtap="onResetView">◎</view>
     </view>
 
-    <view wx:if="{{!panelCollapsed}}" class="canvas-hint">{{viewMode === 'iso' ? '拖动家具自动避让墙与家具 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具自动避让墙与家具'}}</view>
+    <view wx:if="{{anchorMode === 'pick'}}" class="anchor-tip">机位标定 · 点击地面放置机位（眼高 1.5m）</view>
+    <view wx:elif="{{anchorMode === 'direction'}}" class="anchor-tip">在画布上拖动，画出镜头朝向并松开</view>
+    <view wx:elif="{{!panelCollapsed}}" class="canvas-hint">{{viewMode === 'iso' ? '拖动家具自动避让墙与家具 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具自动避让墙与家具'}}</view>
+
+    <view wx:if="{{photoViewAnchor}}" class="photo-view">
+      <view class="photo-view-head">
+        <text class="photo-view-title">机位实景 · 点标注框定位家具</text>
+        <view class="photo-view-close" bindtap="onClosePhotoView">返回 3D</view>
+      </view>
+      <scroll-view scroll-y class="photo-view-scroll">
+        <view class="photo-view-stage">
+          <image src="{{photoViewAnchor.imagePath}}" mode="widthFix" class="photo-view-img" />
+          <view wx:for="{{photoViewAnchor.items}}" wx:key="id" class="photo-bbox" style="left:{{item.left}}%;top:{{item.top}}%;width:{{item.w}}%;height:{{item.h}}%;" data-id="{{item.id}}" bindtap="onPhotoBoxTap">
+            <text class="photo-bbox-label">{{item.label}} {{item.sizeText}}</text>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
 
     <view wx:if="{{panelCollapsed && selectedItem}}" class="mini-selected-tools">
       <view class="mini-tool-btn" data-delta="-90" bindtap="onRotateSelected">−90°</view>
@@ -74,6 +91,7 @@
     <view class="panel-tabs">
       <view class="panel-tab {{panelTab === 'furniture' ? 'active' : ''}}" data-tab="furniture" bindtap="onSwitchTab">家具库</view>
       <view class="panel-tab {{panelTab === 'room' ? 'active' : ''}}" data-tab="room" bindtap="onSwitchTab">房间尺寸</view>
+      <view class="panel-tab {{panelTab === 'photo' ? 'active' : ''}}" data-tab="photo" bindtap="onSwitchTab">机位贴图</view>
       <view class="panel-tab {{panelTab === 'saved' ? 'active' : ''}}" data-tab="saved" bindtap="onSwitchTab">已存方案 ({{savedCount}})</view>
     </view>
 
@@ -129,6 +147,64 @@
       </view>
       <view class="api-note">当前使用「手动尺寸 + 预置 GLB」适配器；后续视频重建、平面图识别可无缝替换重建接口，无需改动摆放交互。</view>
       <view class="api-note">自动化自检：7/7 通过（tests/smoke.test.js）。</view>
+    </scroll-view>
+
+    <scroll-view wx:elif="{{panelTab === 'photo'}}" scroll-y class="panel-body photo-body">
+      <view class="photo-intro">先点机位、画朝向，再上传该机位拍摄的照片；系统会提取沙发、茶几等已有家具按透视位置落到模型里，并同步实景配色。</view>
+      <view class="photo-steps">
+        <view class="photo-btn" bindtap="onStartAnchor">① 标机位 / 画朝向</view>
+        <view class="photo-btn" bindtap="onChooseAnchorPhoto">② 拍照 / 选相册</view>
+      </view>
+
+      <view wx:if="{{anchorDraft}}" class="photo-draft-card">
+        <view class="photo-draft-head">
+          <text class="photo-draft-title">新机位 · 朝 {{anchorDraft.yawDeg}}° · ({{anchorDraft.x}}, {{anchorDraft.y}})m</text>
+          <text class="photo-draft-cancel" bindtap="onCancelAnchor">取消</text>
+        </view>
+        <view wx:if="{{anchorDraft.hasPhoto}}" class="photo-draft-preview">
+          <image src="{{anchorDraft.imagePath}}" mode="widthFix" class="photo-draft-img" />
+          <view wx:for="{{anchorDraft.items}}" wx:key="index" class="photo-bbox draft" style="left:{{item.left}}%;top:{{item.top}}%;width:{{item.w}}%;height:{{item.h}}%;">
+            <text class="photo-bbox-label">{{item.label}}</text>
+          </view>
+        </view>
+        <view wx:else class="photo-empty">尚未上传照片</view>
+
+        <view wx:if="{{photoRecognizing}}" class="photo-progress">
+          <text>{{photoStatus}}（已用 {{photoElapsed}} 秒）</text>
+          <text class="photo-cancel" bindtap="onCancelPhotoRecognize">取消识别</text>
+        </view>
+        <view wx:elif="{{photoStatus}}" class="photo-note">{{photoStatus}}</view>
+        <view wx:if="{{photoError}}" class="photo-error">{{photoError}}</view>
+
+        <view class="photo-steps">
+          <view class="photo-btn primary" bindtap="onRecognizePhoto">③ 识别已有家具</view>
+          <view class="photo-btn" bindtap="onCommitAnchor">完成并落位</view>
+        </view>
+        <view class="photo-palette-row">
+          <switch checked="{{photoPaletteEnabled}}" bindchange="onTogglePhotoPalette" color="#2563eb" />
+          <text class="photo-palette-label">同步照片主色到房间与墙面</text>
+          <view wx:if="{{anchorDraft.palette}}" class="photo-swatches">
+            <view class="photo-swatch" style="background: {{anchorDraft.palette.floor}}"></view>
+            <view class="photo-swatch" style="background: {{anchorDraft.palette.wall}}"></view>
+            <view class="photo-swatch" style="background: {{anchorDraft.palette.accent}}"></view>
+          </view>
+        </view>
+      </view>
+
+      <view class="section-title">已标机位 ({{anchors.length}})</view>
+      <view wx:if="{{anchors.length === 0}}" class="photo-empty">还没有机位，点上方「① 标机位 / 画朝向」开始</view>
+      <view wx:else class="photo-anchor-list">
+        <view wx:for="{{anchors}}" wx:key="id" class="photo-anchor-card">
+          <view class="photo-anchor-info">
+            <text class="photo-anchor-name">机位 {{index + 1}} · 朝 {{item.yawDeg}}°</text>
+            <text class="photo-anchor-sub">({{item.x}}, {{item.y}})m · {{item.itemCount}} 件家具 · {{item.hasPhoto ? '已绑照片' : '无照片'}}</text>
+          </view>
+          <view class="photo-anchor-actions">
+            <text class="photo-anchor-link" data-id="{{item.id}}" bindtap="onOpenPhotoView">实景</text>
+            <text class="photo-anchor-del" data-id="{{item.id}}" bindtap="onDeleteAnchor">删除</text>
+          </view>
+        </view>
+      </view>
     </scroll-view>
 
     <view wx:else class="panel-body saved-body">

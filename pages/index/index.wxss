@@ -618,3 +618,277 @@
 .action-icon {
   font-size: 26rpx;
 }
+
+/* 机位照片贴图 */
+.anchor-tip {
+  position: absolute;
+  left: 24rpx;
+  right: 24rpx;
+  top: 96rpx;
+  z-index: 8;
+  padding: 16rpx 20rpx;
+  border-radius: 12rpx;
+  background: rgba(37, 99, 235, 0.94);
+  color: #ffffff;
+  font-size: 24rpx;
+  text-align: center;
+}
+
+.photo-view {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  background: rgba(15, 23, 42, 0.92);
+}
+
+.photo-view-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18rpx 24rpx;
+  color: #ffffff;
+}
+
+.photo-view-title {
+  font-size: 24rpx;
+}
+
+.photo-view-close {
+  padding: 10rpx 22rpx;
+  border-radius: 10rpx;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 23rpx;
+}
+
+.photo-view-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 0 20rpx 24rpx;
+}
+
+.photo-view-stage {
+  position: relative;
+  width: 100%;
+  font-size: 0;
+}
+
+.photo-view-img {
+  width: 100%;
+  border-radius: 10rpx;
+}
+
+.photo-bbox {
+  position: absolute;
+  box-sizing: border-box;
+  border: 3rpx solid #2563eb;
+  background: rgba(37, 99, 235, 0.14);
+  border-radius: 6rpx;
+}
+
+.photo-bbox.draft {
+  border: 2rpx solid #10b981;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.photo-bbox-label {
+  position: absolute;
+  left: 0;
+  top: -32rpx;
+  padding: 2rpx 10rpx;
+  border-radius: 6rpx;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 18rpx;
+  white-space: nowrap;
+}
+
+.photo-bbox.draft .photo-bbox-label {
+  background: #059669;
+}
+
+.photo-body {
+  padding: 20rpx 24rpx;
+}
+
+.photo-intro {
+  padding: 14rpx 16rpx;
+  border-radius: 12rpx;
+  background: #eff6ff;
+  color: #1e40af;
+  font-size: 22rpx;
+  line-height: 1.6;
+}
+
+.photo-steps {
+  display: flex;
+  gap: 14rpx;
+  margin: 16rpx 0;
+}
+
+.photo-btn {
+  flex: 1;
+  min-height: 68rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12rpx;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 23rpx;
+  font-weight: 600;
+  text-align: center;
+}
+
+.photo-btn.primary {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.photo-draft-card {
+  padding: 16rpx;
+  border-radius: 14rpx;
+  border: 2rpx solid #bfdbfe;
+  background: #ffffff;
+}
+
+.photo-draft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.photo-draft-title {
+  font-size: 23rpx;
+  font-weight: 600;
+  color: #1e3a8a;
+}
+
+.photo-draft-cancel {
+  font-size: 22rpx;
+  color: #64748b;
+}
+
+.photo-draft-preview {
+  position: relative;
+  margin-top: 14rpx;
+  font-size: 0;
+}
+
+.photo-draft-img {
+  width: 100%;
+  border-radius: 10rpx;
+}
+
+.photo-empty {
+  padding: 16rpx 0;
+  color: #94a3b8;
+  font-size: 22rpx;
+  text-align: center;
+}
+
+.photo-progress,
+.photo-note {
+  margin-top: 12rpx;
+  padding: 12rpx 14rpx;
+  border-radius: 10rpx;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 22rpx;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.photo-cancel {
+  color: #dc2626;
+  font-weight: 600;
+}
+
+.photo-error {
+  margin-top: 12rpx;
+  padding: 12rpx 14rpx;
+  border-radius: 10rpx;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 22rpx;
+}
+
+.photo-palette-row {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+  margin-top: 8rpx;
+}
+
+.photo-palette-label {
+  flex: 1;
+  font-size: 21rpx;
+  color: #475569;
+}
+
+.photo-swatches {
+  display: flex;
+  gap: 6rpx;
+}
+
+.photo-swatch {
+  width: 28rpx;
+  height: 28rpx;
+  border-radius: 6rpx;
+  border: 1rpx solid #cbd5e1;
+}
+
+.photo-anchor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12rpx;
+}
+
+.photo-anchor-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14rpx 16rpx;
+  border-radius: 12rpx;
+  background: #ffffff;
+  border: 1rpx solid #e2e8f0;
+}
+
+.photo-anchor-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4rpx;
+}
+
+.photo-anchor-name {
+  font-size: 23rpx;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.photo-anchor-sub {
+  font-size: 20rpx;
+  color: #64748b;
+}
+
+.photo-anchor-actions {
+  display: flex;
+  gap: 18rpx;
+}
+
+.photo-anchor-link {
+  font-size: 23rpx;
+  color: #2563eb;
+}
+
+.photo-anchor-del {
+  font-size: 23rpx;
+  color: #dc2626;
+}
