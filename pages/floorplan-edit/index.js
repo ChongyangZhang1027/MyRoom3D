@@ -356,6 +356,9 @@ Page({
       const text = String(errorText || '');
       const stage = stageText ? '（' + stageText.replace(/…$/, '') + '）' : '';
       if (/识别已取消/.test(text)) return '已取消识别';
+      if (/识别连接中断/.test(text)) {
+        return '识别连接中断，已自动停止（后台任务已取消）。可稍后重试，或点「载入示例户型 / 手动录入」继续。';
+      }
       if (/504|网关超时|超时|timeout/i.test(text)) {
         return (
           '识别超时' + stage +

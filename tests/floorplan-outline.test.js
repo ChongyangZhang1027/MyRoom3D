@@ -376,3 +376,72 @@ test('recognizeFloorplanAsync：线上服务无异步接口时自动降级为同
   assert.equal(result.mode, 'staged-fallback');
   assert.equal(calls.length, 3);
 });
+
+test('recognizeFloorplanAsync：单次轮询超时自动重连，不中断识别', async () => {
+  const calls = [];
+  const progress = [];
+  let gets = 0;
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (opts.method === 'POST') {
+      return makeResponse({ task_id: 'task-retry', status: 'pending' });
+    }
+    gets += 1;
+    if (gets === 1) {
+      return Promise.reject(new Error('识别请求超时（超过 25 秒）'));
+    }
+    if (gets === 2) {
+      return makeResponse({ task_id: 'task-retry', status: 'pending' });
+    }
+    return makeResponse({
+      task_id: 'task-retry',
+      status: 'done',
+      result: {
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              confidence: 0.8,
+              outline: L_OUTLINE,
+              bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+              rooms: [
+                { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+              ],
+            }),
+          },
+        }],
+      },
+    });
+  };
+  const result = await recognizer.recognizeFloorplanAsync({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    endpoint: 'https://example.test/v1/chat/completions?sharecode=DWX3',
+    requestFn,
+    onProgress: (p) => progress.push(p.message),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, 'async');
+  assert.equal(gets, 3);
+  assert.ok(progress.some((m) => /重连/.test(m)));
+});
+
+test('recognizeFloorplanAsync：连续轮询失败后自动停止并取消服务端任务', async () => {
+  const calls = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (opts.method === 'POST') {
+      return makeResponse({ task_id: 'task-fail', status: 'pending' });
+    }
+    if (opts.method === 'DELETE') {
+      return makeResponse({ task_id: 'task-fail', status: 'cancelled' });
+    }
+    return Promise.reject(new Error('识别请求超时（超过 25 秒）'));
+  };
+  const result = await recognizer.recognizeFloorplanAsync({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    endpoint: 'https://example.test/v1/chat/completions?sharecode=DWX3',
+    requestFn,
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /识别连接中断/);
+  assert.equal(calls.filter((c) => c.method === 'DELETE').length, 1);
+});

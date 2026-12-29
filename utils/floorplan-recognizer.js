@@ -1075,8 +1075,9 @@ function recognizeFloorplanStaged(options) {
 
 /* ==================== 异步任务模式（绕开网关 60s 限制） ==================== */
 const ASYNC_POLL_INTERVAL_MS = 3000;
-const ASYNC_SHORT_TIMEOUT_MS = 15000;
+const ASYNC_SHORT_TIMEOUT_MS = 25000;
 const ASYNC_DEFAULT_TOTAL_MS = 240000;
+const ASYNC_MAX_POLL_FAILURES = 5;
 const ASYNC_SYSTEM_PROMPT =
   '你是平面图识别助手。只输出一个 JSON 对象，不输出解释文字或 Markdown。' +
   '坐标原点在平面图左下角，x 向右、y 向上，单位米，数值保留 2 位小数。' +
@@ -1161,6 +1162,53 @@ function recognizeFloorplanAsync(options) {
     notifyProgress(opts, 'async', 1, message);
   }
 
+  function submitTask(bodyText, attempts) {
+    function retrySubmit(message) {
+      if (attempts <= 1) return null;
+      progress('连接波动，正在重新提交识别任务…');
+      return new Promise(function (resolve) {
+        setTimeout(resolve, 1000);
+      }).then(function () {
+        return submitTask(bodyText, attempts - 1);
+      });
+    }
+    return asyncRequest(
+      opts,
+      taskUrl,
+      'POST',
+      bodyText,
+      ASYNC_SHORT_TIMEOUT_MS
+    ).then(
+      function (response) {
+        if (response && response.statusCode === 404) {
+          // 线上服务尚未部署异步接口时，自动降级为同步两阶段链路
+          return recognizeFloorplanStaged(opts).then(function (fallback) {
+            return Object.assign({}, fallback, {
+              mode: 'staged-fallback',
+            });
+          });
+        }
+        const parsed = parseAsyncResponse(response);
+        if (!parsed || !parsed.task_id) {
+          const retry = attempts > 1 && response && response.statusCode >= 500
+            ? retrySubmit('服务暂时繁忙')
+            : null;
+          if (retry) return retry;
+          throw new Error('识别服务未返回任务编号');
+        }
+        taskId = String(parsed.task_id);
+        return taskId;
+      },
+      function (err) {
+        const message = err && err.message ? err.message : '';
+        if (/识别已取消/.test(message)) throw err;
+        const retry = retrySubmit(message);
+        if (retry) return retry;
+        throw err;
+      }
+    );
+  }
+
   const mainPromise = readImageAsDataUrl(imagePath)
     .then(function (dataUrl) {
       const imageUrl =
@@ -1191,71 +1239,83 @@ function recognizeFloorplanAsync(options) {
       const header = { 'Content-Type': 'application/json' };
       if (apiKey) header.Authorization = 'Bearer ' + apiKey;
       progress('已提交识别任务，正在识别外墙轮廓与房间…');
-      return asyncRequest(
-        opts,
-        taskUrl,
-        'POST',
-        JSON.stringify(body),
-        ASYNC_SHORT_TIMEOUT_MS
-      ).then(function (response) {
-        if (response && response.statusCode === 404) {
-          // 线上服务尚未部署异步接口时，自动降级为同步两阶段链路
-          return recognizeFloorplanStaged(opts).then(function (fallback) {
-            return Object.assign({}, fallback, {
-              mode: 'staged-fallback',
-            });
-          });
-        }
-        const parsed = parseAsyncResponse(response);
-        if (!parsed || !parsed.task_id) {
-          throw new Error('识别服务未返回任务编号');
-        }
-        taskId = String(parsed.task_id);
-        return taskId;
-      });
+      return submitTask(JSON.stringify(body), 2);
     })
     .then(function (submitted) {
       if (typeof submitted !== 'string') return submitted;
       return poll();
     });
 
+  let pollFailures = 0;
+
   function poll() {
-      if (opts.abortSignal && opts.abortSignal.aborted) {
-        throw new Error('识别已取消');
-      }
-      const elapsed = Date.now() - startedAt;
-      if (elapsed >= totalTimeoutMs) {
-        cancelTask();
-        throw new Error('识别超时（已自动停止，耗时超过 ' + Math.round(totalTimeoutMs / 1000) + ' 秒）');
-      }
-      const pollUrl =
-        asyncUrl(endpoint, '/v1/tasks/' + encodeURIComponent(taskId));
-      return asyncRequest(opts, pollUrl, 'GET', '', ASYNC_SHORT_TIMEOUT_MS).then(
-        function (response) {
-          const parsed = parseAsyncResponse(response);
-          const state = parsed && parsed.status;
-          const seconds = Math.floor((Date.now() - startedAt) / 1000);
-          if (state === 'done') {
-            return {
-              ok: true,
-              raw: parseAsyncResponse(parsed.result),
-              content: parsed.result,
-              mode: 'async',
-              elapsedSeconds: seconds,
-            };
-          }
-          if (state === 'failed') {
-            throw new Error(parsed.error || '识别服务处理失败');
-          }
-          if (state === 'cancelled') {
-            throw new Error('识别已取消');
-          }
-          progress('正在识别外墙轮廓与房间…（已用 ' + seconds + ' 秒）');
-          return new Promise(function (resolve) {
-            setTimeout(resolve, ASYNC_POLL_INTERVAL_MS);
-          }).then(poll);
+    if (opts.abortSignal && opts.abortSignal.aborted) {
+      throw new Error('识别已取消');
+    }
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= totalTimeoutMs) {
+      cancelTask();
+      throw new Error('识别超时（已自动停止，耗时超过 ' + Math.round(totalTimeoutMs / 1000) + ' 秒）');
+    }
+    const pollUrl =
+      asyncUrl(endpoint, '/v1/tasks/' + encodeURIComponent(taskId));
+    return asyncRequest(opts, pollUrl, 'GET', '', ASYNC_SHORT_TIMEOUT_MS).then(
+      function (response) {
+        pollFailures = 0;
+        if (response && response.statusCode >= 500) {
+          return pollTransientError('服务暂时繁忙');
         }
+        const parsed = parseAsyncResponse(response);
+        const state = parsed && parsed.status;
+        const seconds = Math.floor((Date.now() - startedAt) / 1000);
+        if (state === 'done') {
+          return {
+            ok: true,
+            raw: parseAsyncResponse(parsed.result),
+            content: parsed.result,
+            mode: 'async',
+            elapsedSeconds: seconds,
+          };
+        }
+        if (state === 'failed') {
+          throw new Error(parsed.error || '识别服务处理失败');
+        }
+        if (state === 'cancelled') {
+          throw new Error('识别已取消');
+        }
+        progress('正在识别外墙轮廓与房间…（已用 ' + seconds + ' 秒）');
+        return new Promise(function (resolve) {
+          setTimeout(resolve, ASYNC_POLL_INTERVAL_MS);
+        }).then(poll);
+      },
+      function (err) {
+        const message = err && err.message ? err.message : '';
+        if (/识别已取消/.test(message)) throw err;
+        return pollTransientError(message);
+      }
+    );
+  }
+
+  function pollTransientError(message) {
+    if (opts.abortSignal && opts.abortSignal.aborted) {
+      throw new Error('识别已取消');
+    }
+    if (Date.now() - startedAt >= totalTimeoutMs) {
+      cancelTask();
+      throw new Error('识别超时（已自动停止，耗时超过 ' + Math.round(totalTimeoutMs / 1000) + ' 秒）');
+    }
+    pollFailures += 1;
+    if (pollFailures >= ASYNC_MAX_POLL_FAILURES) {
+      cancelTask();
+      throw new Error(
+        '识别连接中断（' + (message || '请求超时') + '），已自动停止，可稍后重试'
       );
+    }
+    const seconds = Math.floor((Date.now() - startedAt) / 1000);
+    progress('连接波动，正在重连…（已用 ' + seconds + ' 秒）');
+    return new Promise(function (resolve) {
+      setTimeout(resolve, Math.min(2000, 800 * pollFailures));
+    }).then(poll);
   }
 
   return mainPromise.catch(function (err) {
