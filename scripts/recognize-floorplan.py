@@ -35,17 +35,25 @@ from urllib import request as urlrequest
 
 DEFAULT_TIMEOUT = 60.0
 PRIMARY_HINT = (
-    "主识别：请仔细读取这张平面图，输出完整、坐标自洽的房间分区、外框与尺寸链 JSON。"
+    "主识别：请仔细沿着图纸粗黑外墙走一遍，先看清房子的真实轮廓（可能是 L 形、凹形、缺角），"
+    "再输出房间分区、室外缺角 cutouts、最大外接框 bounds 与尺寸链 JSON。"
+    "外框 bounds 按图纸总尺寸填写；外接矩形内、外墙以外的空白缺角必须列在 cutouts 中，"
+    "严禁给缺角编造房间或把房间拉伸去填满缺角；室内连续铺满，不留室内空隙。"
 )
 SECONDARY_HINT = (
-    "独立复核：请当成第一次看到这张图，独立重新读取房间边界与尺寸链，"
+    "独立复核：请当成第一次看到这张图，独立重新读取房间边界、室外缺角与尺寸链，"
     "不要参考任何既有结果，只输出 JSON。"
 )
 SYSTEM_PROMPT = (
     "你是平面图结构化识别助手。只输出一个 JSON 对象，不要输出解释文字、Markdown 或代码块。"
     "坐标原点在平面图左下角，x 向右、y 向上，单位米，所有数值保留 2 位小数。"
+    "轮廓规则：bounds 是图纸标注的总宽/总深（最大外接矩形）；粗黑外墙围出的室内写入 rooms，"
+    "外接矩形内、外墙以外的空白缺角写入 cutouts（每项 {\"x\":数字,\"y\":数字,\"width\":数字,\"depth\":数字}，无缺角则 []）。"
+    "严禁把 cutouts 写成房间，严禁为覆盖 bounds 而拉伸房间或编造房间。"
+    "室内房间应连续贴合、允许重叠表达不规则边界；分区数量宜少而完整，名称简短平实，不确定用途 name 填 \"\"。"
     'JSON 契约：{"confidence":0~1,"bounds":{"width":数字,"depth":数字,"height":数字},'
-    '"rooms":[{"id":"字符串","name":"中文房间名","x":数字,"y":数字,"width":数字,"depth":数字}],'
+    '"cutouts":[{"x":数字,"y":数字,"width":数字,"depth":数字}],'
+    '"rooms":[{"id":"字符串","name":"中文房间名或空字符串","x":数字,"y":数字,"width":数字,"depth":数字}],'
     '"dimensionChain":{"x":[分段米数],"y":[分段米数]}}。'
     "看不清的尺寸请降低 confidence，不要臆造。"
 )
@@ -209,6 +217,7 @@ def build_payload(data_url, hint, temperature, model):
         hint
         + "\n请按以下 JSON 结构返回："
         '{"confidence":0~1,"bounds":{"width":米,"depth":米,"height":米},'
+        '"cutouts":[{"x":0,"y":0,"width":0,"depth":0}],'
         '"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}],'
         '"dimensionChain":{"x":[],"y":[]}}。'
         "坐标原点在左下角，x 向右、y 向上，单位米，禁止输出解释文字。"

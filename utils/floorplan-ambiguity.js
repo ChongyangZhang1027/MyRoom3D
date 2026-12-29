@@ -386,13 +386,24 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
     }
   });
 
-  // 面积缺口 / 超出
+  // 面积缺口 / 超出（以室内面积 = 外框面积 - 室外缺角面积为基准）
   if (boundsValid && validRooms.length > 0) {
     const totalRoomArea = validRooms.reduce(function (sum, item) {
       return sum + item.room.width * item.room.depth;
     }, 0);
     const boundsArea = bounds.width * bounds.depth;
-    const diff = totalRoomArea - boundsArea;
+    const rawCutouts = Array.isArray(s.cutouts) ? s.cutouts : [];
+    let cutoutArea = 0;
+    rawCutouts.forEach(function (cut) {
+      if (!cut || typeof cut !== 'object') return;
+      const x1 = Math.max(0, Number(cut.x) || 0);
+      const y1 = Math.max(0, Number(cut.y) || 0);
+      const x2 = Math.min(bounds.width, (Number(cut.x) || 0) + (Number(cut.width) || 0));
+      const y2 = Math.min(bounds.depth, (Number(cut.y) || 0) + (Number(cut.depth) || 0));
+      if (x2 > x1 && y2 > y1) cutoutArea += (x2 - x1) * (y2 - y1);
+    });
+    const interiorArea = Math.max(0, boundsArea - cutoutArea);
+    const diff = totalRoomArea - interiorArea;
     if (diff > AREA_EPS) {
       issues.push(
         makeIssue(
@@ -400,8 +411,8 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
           'warning',
           '房间总面积 ' +
             formatArea(totalRoomArea) +
-            ' m²，超过外框面积 ' +
-            formatArea(boundsArea) +
+            ' m²，超过室内面积 ' +
+            formatArea(interiorArea) +
             ' m²（多出 ' +
             formatArea(diff) +
             ' m²）；不规则房型、重叠或近似矩形房间允许出现该差异，不会拦截载入',
@@ -411,17 +422,17 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
       );
     } else if (diff < -AREA_EPS) {
       const deficit = -diff;
-      const ratio = boundsArea > 0 ? deficit / boundsArea : 0;
+      const ratio = interiorArea > 0 ? deficit / interiorArea : 0;
       const percent = Math.round(ratio * 10000) / 100;
-      if (deficit > boundsArea * AREA_DEFICIT_RATIO + AREA_EPS) {
+      if (deficit > interiorArea * AREA_DEFICIT_RATIO + AREA_EPS) {
         issues.push(
           makeIssue(
             'AREA_GAP',
             'warning',
             '房间总面积 ' +
               formatArea(totalRoomArea) +
-              ' m²，比外框面积 ' +
-              formatArea(boundsArea) +
+              ' m²，比室内面积 ' +
+              formatArea(interiorArea) +
               ' m² 少 ' +
               formatArea(deficit) +
               ' m²（缺口 ' +
@@ -438,8 +449,8 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
             'warning',
             '房间总面积 ' +
               formatArea(totalRoomArea) +
-              ' m²，比外框面积 ' +
-              formatArea(boundsArea) +
+              ' m²，比室内面积 ' +
+              formatArea(interiorArea) +
               ' m² 少 ' +
               formatArea(deficit) +
               ' m²（未分区/井道/退台占 ' +
@@ -452,6 +463,24 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
       }
     }
   }
+
+  // 房间侵入室外缺角
+  geoWarnings.forEach(function (entry) {
+    const parsed = parseValidationEntry(entry);
+    if (parsed.code === 'ROOM_IN_CUTOUT') {
+      issues.push(
+        makeIssue(
+          'ROOM_IN_CUTOUT',
+          'warning',
+          '房间侵入室外缺角：' +
+            (parsed.detail || '有房间画在了缺角区域') +
+            '；不拦截载入',
+          null,
+          '可在画布点「标缺角」后点选该区域，或直接删除/缩小误识别的房间'
+        )
+      );
+    }
+  });
 
   // 房间重叠
   for (let i = 0; i < validRooms.length; i++) {
@@ -521,6 +550,7 @@ function buildAmbiguityReport(spec, validation, crossCheck) {
     ROOM_OUT_OF_BOUNDS: true,
     AREA_MISMATCH: true,
     AREA_UNDERCOVERAGE: true,
+    ROOM_IN_CUTOUT: true,
     MISSING_DIMENSION_CHAIN: true,
   };
   geoErrors.forEach(function (entry) {

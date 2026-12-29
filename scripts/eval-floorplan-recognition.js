@@ -272,6 +272,18 @@ async function runEval(args) {
       warnings: validation.warnings,
       metrics: validation.metrics,
     },
+    raw: result.primary,
+    coverage: {
+      gapArea: coverageAfter.gapArea,
+      coverage: coverageAfter.coverage,
+      cutoutArea: coverageAfter.cutoutArea || 0,
+      cutoutBoxes: coverageAfter.cutoutBoxes || [],
+    },
+    spec: {
+      bounds: filled.spec.bounds,
+      cutouts: filled.spec.cutouts || [],
+      rooms: filled.spec.rooms,
+    },
   });
 }
 

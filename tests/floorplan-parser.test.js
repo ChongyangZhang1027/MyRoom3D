@@ -471,3 +471,85 @@ test('floorplan-parser: normalizeRawFloorplan alignBounds+fillGaps 铺满且 gol
   assert.equal(parser.computeCoverage(golden).gapArea, 0);
   assert.equal(parser.validateGeometry(golden).valid, true);
 });
+
+test('floorplan-parser: 室外缺角 cutouts 不被铺满、不计入室内空隙', () => {
+  // 9.8×13.4 外接框，右上角缺 2.3×5.6 = 12.88 ㎡
+  const raw = {
+    bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+    cutouts: [{ x: 7.5, y: 7.8, width: 2.3, depth: 5.6 }],
+    rooms: [
+      { id: 'a', name: '活动室', x: 0, y: 0, width: 2.9, depth: 5.6 },
+      { id: 'b', name: '起居室', x: 2.9, y: 0, width: 3.7, depth: 5.6 },
+      { id: 'c', name: '卧室', x: 6.6, y: 0, width: 3.2, depth: 5.6 },
+      { id: 'd', name: '餐厅', x: 2.9, y: 5.6, width: 4.6, depth: 2.2 },
+      { id: 'e', name: '卫生间', x: 6.0, y: 5.6, width: 1.5, depth: 2.2 },
+      { id: 'f', name: '厨房', x: 0.65, y: 10.05, width: 2.65, depth: 3.35 },
+      { id: 'g', name: '卧室', x: 3.3, y: 10.05, width: 4.2, depth: 3.35 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  const cov = parser.computeCoverage(spec);
+  assert.equal(cov.envelopeArea, 131.32);
+  assert.equal(cov.cutoutArea, 12.88);
+  assert.equal(cov.totalArea, 118.44);
+  assert.ok(cov.coverage > 0.7, '室内已覆盖主要区域');
+
+  const filled = parser.fillFloorplanGaps(spec);
+  const cutout = filled.spec.cutouts[0];
+  assert.ok(cutout, '缺角必须保留');
+  assert.equal(cutout.width, 2.3);
+  assert.equal(cutout.depth, 5.6);
+  const overlapping = filled.spec.rooms.filter(function (r) {
+    const ox = Math.min(r.x + r.width, cutout.x + cutout.width) - Math.max(r.x, cutout.x);
+    const oy = Math.min(r.y + r.depth, cutout.y + cutout.depth) - Math.max(r.y, cutout.y);
+    return ox > 0.05 && oy > 0.05;
+  });
+  assert.equal(overlapping.length, 0, '铺满绝不能把房间填进室外缺角');
+});
+
+test('floorplan-parser: 识别误把缺角填成房间时自动裁掉，并按室内面积校验', () => {
+  const raw = {
+    bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+    cutouts: [{ x: 7.5, y: 7.8, width: 2.3, depth: 5.6 }],
+    rooms: [
+      { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+      { id: 'wrong', name: '卧室', x: 7.5, y: 7.8, width: 2.3, depth: 5.6 },
+      { id: 'mid', name: '餐厅', x: 0, y: 7.8, width: 7.5, depth: 2.25 },
+      { id: 'top', name: '厨房', x: 0, y: 10.05, width: 7.5, depth: 3.35 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  assert.equal(spec.rooms.length, 3, '整个落在缺角内的房间应被删除');
+  assert.equal(spec.rooms[0].id, 'main');
+  assert.equal(spec.rooms[2].id, 'top');
+  const geo = parser.validateGeometry(spec);
+  assert.equal(geo.valid, true);
+  assert.equal(
+    geo.warnings.some(function (w) { return w.indexOf('AREA_MISMATCH') === 0; }),
+    false,
+    '室内面积基准下不应误报面积超限'
+  );
+  const cov = parser.computeCoverage(spec);
+  assert.equal(cov.cutoutArea, 12.88);
+  assert.equal(cov.gapArea, 0);
+});
+
+test('floorplan-parser: alignRoomsToBounds 同时缩放 rooms 与 cutouts，保留缺角', () => {
+  const raw = {
+    bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+    cutouts: [{ x: 6.0, y: 6.24, width: 1.84, depth: 4.48 }],
+    rooms: [
+      { id: 'a', name: '客厅', x: 0, y: 0, width: 6.0, depth: 6.24 },
+      { id: 'b', name: '厨房', x: 0.52, y: 8.04, width: 5.48, depth: 2.68 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  const result = parser.alignRoomsToBounds(spec, {});
+  assert.equal(result.aligned, true);
+  assert.equal(result.spec.cutouts.length, 1);
+  assert.ok(Math.abs(result.spec.cutouts[0].x - 7.5) < 0.05);
+  assert.ok(Math.abs(result.spec.cutouts[0].width - 2.3) < 0.05);
+  assert.ok(Math.abs(result.spec.cutouts[0].y - 7.8) < 0.05);
+  assert.ok(Math.abs(result.spec.cutouts[0].depth - 5.6) < 0.05);
+  assert.equal(parser.computeCoverage(result.spec).cutoutArea, 12.88);
+});

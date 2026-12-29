@@ -21,7 +21,7 @@ const SOURCE_NAMES = ['floorplan', 'roomVisual', 'photo', 'furniture'];
 const FURNITURE_SOURCES = ['preset', 'photo', 'video', 'manual'];
 const MESH_TYPES = ['glb', '3dgs', 'pcd'];
 const DEFAULT_COLORS = ['#e6f0fa', '#f6e7d7', '#f1e8f7', '#f8eedb', '#e3f4f1', '#edf2e4'];
-const GEOMETRY_FIELDS = ['bounds', 'rooms', 'walls', 'dimensionChain'];
+const GEOMETRY_FIELDS = ['bounds', 'rooms', 'walls', 'dimensionChain', 'cutouts'];
 
 function round2(value) {
   const n = Number(value);
@@ -157,6 +157,35 @@ function normalizeRooms(rooms) {
             ? room.color
             : DEFAULT_COLORS[index % DEFAULT_COLORS.length],
       };
+    });
+}
+
+/**
+ * 归一化外框内的「室外缺角/凹口」矩形列表（cutouts）。
+ * bounds 是图纸最大外接矩形，cutouts 表示其中不属于房子的部分；
+ * 实际室内面积 = bounds 面积 - cutouts 并集面积。
+ */
+function normalizeCutouts(cutouts) {
+  if (!Array.isArray(cutouts)) return [];
+  return cutouts
+    .filter(function (item) {
+      return item && typeof item === 'object';
+    })
+    .map(function (item, index) {
+      const x = parseNumber(item.x);
+      const y = parseNumber(item.y);
+      const width = parseNumber(item.width);
+      const depth = parseNumber(item.depth);
+      return {
+        id: typeof item.id === 'string' && item.id ? item.id : 'cutout-' + (index + 1),
+        x: round2(x === null ? 0 : x),
+        y: round2(y === null ? 0 : y),
+        width: round2(width === null ? 0 : width),
+        depth: round2(depth === null ? 0 : depth),
+      };
+    })
+    .filter(function (item) {
+      return item.width > 0.01 && item.depth > 0.01;
     });
 }
 
@@ -371,6 +400,7 @@ function normalizeSceneSpec(spec) {
     bounds: normalizeBounds(input.bounds),
     rooms: normalizeRooms(input.rooms),
     walls: normalizeWalls(input.walls),
+    cutouts: normalizeCutouts(input.cutouts),
     furniture: normalizeFurniture(input.furniture),
     lighting: normalizeLighting(input.lighting),
     textures: normalizeTextures(input.textures),
@@ -384,6 +414,7 @@ function normalizeSceneSpec(spec) {
     bounds: true,
     rooms: true,
     walls: true,
+    cutouts: true,
     furniture: true,
     lighting: true,
     textures: true,
@@ -742,6 +773,15 @@ function toFloorplan(spec) {
     id: meta.id || 'floorplan',
     name: meta.name || '未命名户型',
     sourceNote: meta.sourceNote || '',
+    cutouts: s.cutouts.map(function (cutout) {
+      return {
+        id: cutout.id,
+        x: cutout.x,
+        y: cutout.y,
+        width: cutout.width,
+        depth: cutout.depth,
+      };
+    }),
     bounds: {
       width: s.bounds.width,
       depth: s.bounds.depth,
@@ -871,6 +911,8 @@ function mergeSource(spec, sourceName, patch, options) {
         out.rooms = normalizeRooms(incoming.rooms);
       } else if (field === 'walls') {
         out.walls = normalizeWalls(incoming.walls);
+      } else if (field === 'cutouts') {
+        out.cutouts = normalizeCutouts(incoming.cutouts);
       } else if (field === 'dimensionChain') {
         out.dimensionChain = clone(incoming.dimensionChain);
       }

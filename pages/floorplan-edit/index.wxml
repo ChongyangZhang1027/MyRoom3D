@@ -1,7 +1,7 @@
 <view class="page">
   <view class="hero">
     <text class="hero-title">平面图识别与修正</text>
-    <text class="hero-sub">上传平面图 → 自动识别 → 铺满外框 → 人工修正 → 保存版本并载入主场景。外框以图纸总尺寸为准、外框以内为连续空间不留空隙；支持不规则房型、房间重叠与留空名称，点选房间后可在画布上直接删除。识别由服务端完成，无需任何配置。</text>
+    <text class="hero-sub">上传平面图 → 自动识别 → 人工修正 → 保存版本并载入主场景。外框是图纸最大外接矩形；外墙外的缺角标为灰色斜线「室外缺角」，不会被自动填成房间；室内连续铺满，红色斜线为室内未覆盖空隙。支持不规则房型、房间重叠与留空名称。识别由服务端完成，无需任何配置。</text>
   </view>
 
   <view class="card">
@@ -25,19 +25,22 @@
   <view class="card">
     <view class="section-row">
       <view class="section-title no-margin">② 分区预览与修正</view>
-      <text class="section-tip">点选房间可拖动位置 / 直接删除；拖动手柄调尺寸；双指缩放 / 空白处拖动画布；红色斜线为未覆盖空隙</text>
+      <text class="section-tip">点选房间可拖动位置 / 直接删除；拖动手柄调尺寸；双指缩放 / 空白处拖动画布；红色斜线=室内空隙，灰色斜线=室外缺角</text>
     </view>
     <view class="canvas-wrap">
       <canvas type="2d" id="fpCanvas" class="fp-canvas" bindtouchstart="onCanvasTouchStart" catchtouchmove="onCanvasTouchMove" bindtouchend="onCanvasTouchEnd" bindtouchcancel="onCanvasTouchEnd"></canvas>
+      <view wx:if="{{cutoutMode}}" class="cutout-mode-tip">标缺角模式：拖动框选室外缺角，点已有缺角可取消</view>
       <view class="canvas-toolbar">
         <text class="zoom-text">{{canvasZoomText}}</text>
         <view class="toolbar-btn" catchtap="onZoomIn">＋</view>
         <view class="toolbar-btn" catchtap="onZoomOut">－</view>
         <view class="toolbar-btn wide" catchtap="onZoomReset">适应</view>
         <view class="toolbar-btn wide" catchtap="onFillGaps">铺满</view>
+        <view class="toolbar-btn wide {{cutoutMode ? 'active' : ''}}" catchtap="onToggleCutoutMode">{{cutoutMode ? '退出标缺角' : '标缺角'}}</view>
+        <view wx:if="{{cutoutCount > 0}}" class="toolbar-btn wide" catchtap="onClearCutouts">清除缺角</view>
         <view class="toolbar-btn wide {{showUnderlay ? 'active' : ''}}" catchtap="onToggleUnderlay">底图对齐</view>
       </view>
-      <view wx:if="{{selectedRoomId !== null}}" class="canvas-delete-btn" catchtap="onDeleteSelectedRoom">删除选中</view>
+      <view wx:if="{{selectedRoomId !== null && !cutoutMode}}" class="canvas-delete-btn" catchtap="onDeleteSelectedRoom">删除选中</view>
     </view>
     <view class="bounds-row">
       <text class="bounds-label">外框尺寸（对齐图纸）</text>
@@ -50,7 +53,7 @@
         <input class="bounds-input" type="digit" value="{{boundsDepth}}" data-field="depth" bindinput="onBoundsInput" bindblur="onBoundsBlur" />
       </view>
     </view>
-    <view class="coverage-note {{gapStats.gapArea > 0.01 ? 'has-gap' : ''}}">{{gapStats.gapArea > 0.01 ? '未覆盖 ' + gapStats.gapArea + ' ㎡，可点「铺满」自动补齐' : '外框内已铺满，无空隙'}}</view>
+    <view class="coverage-note {{gapStats.gapArea > 0.01 ? 'has-gap' : ''}}">室外缺角 {{gapStats.cutoutArea}} ㎡ · 室内 {{gapStats.totalArea}} ㎡；{{gapStats.gapArea > 0.01 ? '室内未覆盖 ' + gapStats.gapArea + ' ㎡，可点「铺满」补齐或点「标缺角」改为缺角' : '室内已铺满，无空隙'}}</view>
     <view class="confidence-row">
       <view class="confidence-main">
         <text class="confidence-label">综合置信度</text>
