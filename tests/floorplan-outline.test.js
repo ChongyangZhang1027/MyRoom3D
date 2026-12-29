@@ -344,3 +344,35 @@ test('recognizeFloorplanAsync：取消时发送 DELETE 不再继续轮询', asyn
   assert.match(result.error, /识别已取消/);
   assert.equal(calls.filter((c) => c.method === 'DELETE').length, 1);
 });
+
+test('recognizeFloorplanAsync：线上服务无异步接口时自动降级为同步两阶段', async () => {
+  const calls = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (opts.url.indexOf('/v1/tasks') >= 0 && opts.method === 'POST') {
+      return { statusCode: 404, data: '{"error":{"message":"Not Found"}}' };
+    }
+    if (calls.length === 2) {
+      return makeResponse({
+        confidence: 0.9,
+        outline: L_OUTLINE,
+        bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+      });
+    }
+    return makeResponse({
+      confidence: 0.85,
+      rooms: [
+        { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+        { id: 'top', name: '卧室', x: 0, y: 7.8, width: 8.9, depth: 5.6 },
+      ],
+    });
+  };
+  const result = await recognizer.recognizeFloorplanAsync({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    endpoint: 'https://example.test/v1/chat/completions?sharecode=DWX3',
+    requestFn,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, 'staged-fallback');
+  assert.equal(calls.length, 3);
+});
