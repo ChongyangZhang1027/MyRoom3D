@@ -1198,16 +1198,16 @@ function recognizeFloorplanAsync(options) {
         JSON.stringify(body),
         ASYNC_SHORT_TIMEOUT_MS
       ).then(function (response) {
+        if (response && response.statusCode === 404) {
+          // 线上服务尚未部署异步接口时，自动降级为同步两阶段链路
+          return recognizeFloorplanStaged(opts).then(function (fallback) {
+            return Object.assign({}, fallback, {
+              mode: 'staged-fallback',
+            });
+          });
+        }
         const parsed = parseAsyncResponse(response);
         if (!parsed || !parsed.task_id) {
-          if (response && response.statusCode === 404) {
-            // 线上服务尚未部署异步接口时，自动降级为同步两阶段链路
-            return recognizeFloorplanStaged(opts).then(function (fallback) {
-              return Object.assign({}, fallback, {
-                mode: 'staged-fallback',
-              });
-            });
-          }
           throw new Error('识别服务未返回任务编号');
         }
         taskId = String(parsed.task_id);
