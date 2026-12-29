@@ -322,3 +322,64 @@ test('floorplan-parser: 非法输入不抛错并返回可判定的无效结果',
   assert.ok(nullCheck.diffCount > 0);
   assert.ok(nullCheck.confidence <= 0.8);
 });
+
+test('floorplan-parser: computeCoverage 与 fillFloorplanGaps 铺满外框且不修改输入', () => {
+  const raw = {
+    confidence: 0.7,
+    bounds: { width: 6, depth: 4, height: 2.9 },
+    rooms: [
+      { id: 'a', name: '客厅', x: 0, y: 0, width: 3, depth: 2 },
+      { id: 'b', name: '卧室', x: 3, y: 2, width: 3, depth: 2 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  const before = parser.computeCoverage(spec);
+  assert.ok(before.gapArea > 10, '稀疏分区应检出明显空隙');
+  assert.ok(before.gapBoxes.length > 0);
+  assert.ok(before.coverage < 0.6);
+  const snapshot = JSON.stringify(spec.rooms);
+
+  const filled = parser.fillFloorplanGaps(spec);
+  assert.equal(JSON.stringify(spec.rooms), snapshot, '输入 spec 不得被修改');
+  assert.ok(filled.filledCount + filled.addedRooms > 0);
+  assert.ok(filled.coverage >= 0.99, '填补后覆盖率应接近 100%');
+  assert.ok(filled.gapArea <= 0.05);
+  assert.equal(parser.computeCoverage(filled.spec).gapArea, filled.gapArea);
+});
+
+test('floorplan-parser: fillFloorplanGaps 合并未命名极小零碎分区', () => {
+  const raw = {
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [
+      { id: 'a', name: '起居室', x: 0, y: 0, width: 3.9, depth: 3 },
+      { id: 'tiny', name: '', x: 3.9, y: 0, width: 0.1, depth: 0.2 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  const filled = parser.fillFloorplanGaps(spec);
+  assert.equal(filled.mergedCount, 1);
+  assert.equal(filled.spec.rooms.length, 1);
+  assert.equal(filled.spec.rooms[0].name, '起居室');
+  assert.ok(filled.coverage >= 0.99);
+});
+
+test('floorplan-parser: normalizeRawFloorplan 支持 fillGaps 选项且已铺满户型幂等', () => {
+  const gapped = parser.normalizeRawFloorplan(
+    {
+      bounds: { width: 4, depth: 3, height: 2.8 },
+      rooms: [
+        { id: 'a', name: '客厅', x: 0, y: 0, width: 2, depth: 1.5 },
+        { id: 'b', name: '卧室', x: 2, y: 1.5, width: 2, depth: 1.5 },
+      ],
+    },
+    { fillGaps: true }
+  );
+  assert.ok(parser.computeCoverage(gapped).coverage >= 0.99);
+
+  const full = parser.normalizeRawFloorplan(makeRaw());
+  assert.equal(parser.computeCoverage(full).gapArea, 0);
+  const filledFull = parser.fillFloorplanGaps(full);
+  assert.equal(filledFull.filledCount, 0);
+  assert.equal(filledFull.mergedCount, 0);
+  assert.deepStrictEqual(filledFull.spec.rooms, full.rooms);
+});

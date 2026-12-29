@@ -274,6 +274,31 @@
   color: #ffffff;
 }
 
+.canvas-delete-btn {
+  position: absolute;
+  left: 12rpx;
+  bottom: 12rpx;
+  z-index: 3;
+  padding: 10rpx 22rpx;
+  border-radius: 999rpx;
+  background: rgba(220, 38, 38, 0.94);
+  color: #ffffff;
+  font-size: 22rpx;
+  font-weight: 700;
+  box-shadow: 0 4rpx 14rpx rgba(153, 27, 27, 0.24);
+}
+
+.coverage-note {
+  margin-top: 10rpx;
+  font-size: 21rpx;
+  color: #15803d;
+}
+
+.coverage-note.has-gap {
+  color: #dc2626;
+  font-weight: 600;
+}
+
 .bounds-row {
   display: flex;
   margin-top: 14rpx;

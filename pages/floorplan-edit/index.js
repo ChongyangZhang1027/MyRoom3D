@@ -1,5 +1,10 @@
 const { getDemoFloorplan } = require('../../utils/floorplan');
-const { normalizeRawFloorplan, validateGeometry } = require('../../utils/floorplan-parser');
+const {
+  normalizeRawFloorplan,
+  validateGeometry,
+  computeCoverage,
+  fillFloorplanGaps,
+} = require('../../utils/floorplan-parser');
 const { normalizeSceneSpec } = require('../../utils/scene-spec');
 const {
   detectMirror,
@@ -158,6 +163,7 @@ Page({
     showUnderlay: false,
     boundsWidth: '',
     boundsDepth: '',
+    gapStats: { gapArea: 0, coverage: 1 },
   },
 
   onLoad: function () {
@@ -293,6 +299,9 @@ Page({
           '（网络未连通，请确认已加入合法域名后重新进入小程序）'
         );
       }
+      if (/402|Insufficient Balance|余额|额度/i.test(text)) {
+        return '识别服务额度不足，暂时无法识别，可使用「载入示例户型」或手动录入继续';
+      }
       return SERVICE_UNAVAILABLE_MESSAGE;
     }
     if (!this.data.imagePath) {
@@ -317,7 +326,9 @@ Page({
           self.showToast('识别失败，已降级为手动录入');
           return;
         }
-        self.spec = normalizeRawFloorplan(res.primary);
+        const normalized = normalizeRawFloorplan(res.primary);
+        const filled = fillFloorplanGaps(normalized);
+        self.spec = filled.spec;
         self.primaryRaw = res.primary;
         self.secondaryRaw = res.secondary || null;
         self.crossCheck = res.crossCheck || null;
@@ -333,7 +344,10 @@ Page({
         self.updateDiffViews();
         self.refreshDerived();
         self.syncRoomsFromSpec();
-        if (!res.secondary && !res.skippedSecondary) {
+        const fixedCount = filled.filledCount + filled.mergedCount + filled.addedRooms;
+        if (fixedCount > 0) {
+          self.showToast('识别完成，已自动铺满外框并合并 ' + fixedCount + ' 处碎块');
+        } else if (!res.secondary && !res.skippedSecondary) {
           self.showToast('第二模型复核失败，已降级为单模型结果');
         } else {
           self.showToast('识别完成，请核对并修正');
@@ -606,6 +620,13 @@ Page({
 
   refreshDerived: function () {
     if (!this.spec) return;
+    let coverageInfo = { gapArea: 0, coverage: 1, totalArea: 0, gapBoxes: [] };
+    try {
+      coverageInfo = computeCoverage(this.spec);
+    } catch (e) {
+      // 覆盖率计算失败不影响主流程
+    }
+    this.gapInfo = coverageInfo;
     const validation = validateGeometry(this.spec);
     let crossForReport = null;
     if (
@@ -653,6 +674,10 @@ Page({
       confidencePercent: Math.round(confidence * 100),
       confidenceLabel: confidenceLabel,
       summary: report.summary,
+      gapStats: {
+        gapArea: coverageInfo.gapArea,
+        coverage: coverageInfo.coverage,
+      },
       readyToLoad: report.readyToLoad,
       stats: report.stats || { errors: 0, warnings: 0, infos: 0 },
       chainText: this.describeChain(),
@@ -916,6 +941,35 @@ Page({
       });
     } else {
       this.deleteRoomById(id);
+    }
+  },
+
+  onDeleteSelectedRoom: function () {
+    const id = this.data.selectedRoomId;
+    if (!this.spec || !id) {
+      this.showToast('请先点选一个分区');
+      return;
+    }
+    if (this.spec.rooms.length <= 1) {
+      this.showToast('至少保留一个房间');
+      return;
+    }
+    this.deleteRoomById(id);
+    this.showToast('已删除该分区');
+  },
+
+  onFillGaps: function () {
+    if (!this.spec) return;
+    const filled = fillFloorplanGaps(this.spec);
+    this.spec = filled.spec;
+    this.refreshDerived();
+    this.syncRoomsFromSpec();
+    this.drawCanvas();
+    const fixedCount = filled.filledCount + filled.mergedCount + filled.addedRooms;
+    if (fixedCount > 0) {
+      this.showToast('已铺满外框，补齐 ' + fixedCount + ' 处空隙/碎块');
+    } else {
+      this.showToast('外框已铺满，无需填补');
     }
   },
 
@@ -1300,6 +1354,36 @@ Page({
       bounds.width * layout.scale,
       bounds.depth * layout.scale
     );
+    // 标出外框内尚未被房间覆盖的空隙，方便用户一眼看出并点「铺满」
+    try {
+      const gapInfo = this.gapInfo || computeCoverage(this.spec);
+      const gapBoxes = gapInfo.gapBoxes || [];
+      for (let g = 0; g < gapBoxes.length; g++) {
+        const gap = gapBoxes[g];
+        if (!(gap.area > 0.02)) continue;
+        const gx = layout.offX + gap.x * layout.scale;
+        const gy =
+          layout.offY + (bounds.depth - (gap.y + gap.depth)) * layout.scale;
+        const gw = gap.width * layout.scale;
+        const gh = gap.depth * layout.scale;
+        ctx.save();
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+        ctx.fillRect(gx, gy, gw, gh);
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.75)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.rect(gx, gy, gw, gh);
+        ctx.clip();
+        for (let s = -gh; s < gw + gh; s += 10) {
+          ctx.moveTo(gx + s, gy + gh);
+          ctx.lineTo(gx + s + gh, gy);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    } catch (e) {
+      try { ctx.restore(); } catch (e2) {}
+    }
     if (rooms.length === 0) {
       ctx.fillStyle = '#94a3b8';
       ctx.font = '13px sans-serif';

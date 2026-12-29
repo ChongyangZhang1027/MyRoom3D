@@ -306,7 +306,7 @@ function normalizeDimensionChain(rawChain, width, depth) {
  * VLM JSON -> 归一化 SceneSpec（全部尺寸保留 2 位小数）。
  * 输入无效时不抛错，返回带 errors 的 SceneSpec（sources.floorplan.status='needs_review'）。
  */
-function normalizeRawFloorplan(raw) {
+function normalizeRawFloorplan(raw, options) {
   const src = parseRawInput(raw);
   const rooms = normalizeRawRooms(src.rooms !== undefined ? src.rooms : src.room);
   const boundsRaw =
@@ -389,6 +389,10 @@ function normalizeRawFloorplan(raw) {
   }
   const geometry = validateGeometry(spec);
   spec.sources.floorplan.status = geometry.valid ? 'validated' : 'needs_review';
+  if (options && options.fillGaps === true) {
+    const filled = fillFloorplanGaps(spec, options);
+    return filled.spec;
+  }
   return spec;
 }
 
@@ -942,10 +946,314 @@ function crossCheckResults(primary, secondary, options) {
   };
 }
 
+/* ------------------------------------------------------------------ *
+ * 外框铺满与空隙检测（外框固定、内部空间连续）
+ * ------------------------------------------------------------------ */
+
+function validRect(room) {
+  if (!room) return null;
+  const x = toNumber(room.x);
+  const y = toNumber(room.y);
+  const width = toNumber(room.width);
+  const depth = toNumber(room.depth);
+  if (
+    x === null || y === null || width === null || depth === null ||
+    !(width > 0) || !(depth > 0)
+  ) {
+    return null;
+  }
+  return { x: x, y: y, width: width, depth: depth };
+}
+
+function rectUnion(a, b) {
+  const x1 = Math.min(a.x, b.x);
+  const y1 = Math.min(a.y, b.y);
+  const x2 = Math.max(a.x + a.width, b.x + b.width);
+  const y2 = Math.max(a.y + a.depth, b.y + b.depth);
+  return { x: round2(x1), y: round2(y1), width: round2(x2 - x1), depth: round2(y2 - y1) };
+}
+
+function sharedEdgeLength(a, b) {
+  const xOverlap = Math.max(
+    0,
+    Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)
+  );
+  const yOverlap = Math.max(
+    0,
+    Math.min(a.y + a.depth, b.y + b.depth) - Math.max(a.y, b.y)
+  );
+  if (xOverlap > 0.02 && yOverlap <= 0.05) return xOverlap;
+  if (yOverlap > 0.02 && xOverlap <= 0.05) return yOverlap;
+  // 轻微重叠/贴合也视为接触，取较长公共投影
+  if (xOverlap > 0.02 && yOverlap > 0.02) return Math.max(xOverlap, yOverlap);
+  return 0;
+}
+
+function edgeDistance(a, b) {
+  const dx = Math.max(0, Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width)));
+  const dy = Math.max(0, Math.max(a.y - (b.y + b.depth), b.y - (a.y + a.depth)));
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+/**
+ * computeCoverage(spec, cell)
+ * 统计外框内未被任何房间覆盖的空隙面积与包围盒，供页面显示与画布标红。
+ */
+function computeCoverage(spec, cell) {
+  const step = toNumber(cell);
+  const size = step !== null && step > 0.01 ? step : 0.05;
+  const bounds = spec && spec.bounds ? spec.bounds : null;
+  const width = bounds ? toNumber(bounds.width) : null;
+  const depth = bounds ? toNumber(bounds.depth) : null;
+  const totalArea = width !== null && depth !== null && width > 0 && depth > 0
+    ? round2(width * depth)
+    : 0;
+  const rooms = spec && Array.isArray(spec.rooms) ? spec.rooms : [];
+  const rects = [];
+  for (let i = 0; i < rooms.length; i++) {
+    const rect = validRect(rooms[i]);
+    if (rect) rects.push(rect);
+  }
+  if (totalArea <= 0 || rects.length === 0) {
+    return { gapArea: totalArea, coverage: 0, totalArea: totalArea, gapBoxes: [] };
+  }
+  const nx = Math.max(1, Math.ceil(width / size));
+  const ny = Math.max(1, Math.ceil(depth / size));
+  const total = nx * ny;
+  const covered = new Array(total).fill(0);
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    const gx1 = Math.max(0, Math.floor(r.x / size));
+    const gx2 = Math.min(nx - 1, Math.ceil((r.x + r.width) / size) - 1);
+    const gy1 = Math.max(0, Math.floor(r.y / size));
+    const gy2 = Math.min(ny - 1, Math.ceil((r.y + r.depth) / size) - 1);
+    for (let gy = gy1; gy <= gy2; gy++) {
+      const row = gy * nx;
+      for (let gx = gx1; gx <= gx2; gx++) covered[row + gx] = 1;
+    }
+  }
+  const visited = new Array(total).fill(0);
+  const gapBoxes = [];
+  let gapCells = 0;
+  const queue = new Array(total);
+  for (let gy = 0; gy < ny; gy++) {
+    for (let gx = 0; gx < nx; gx++) {
+      const start = gy * nx + gx;
+      if (covered[start] || visited[start]) continue;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      visited[start] = 1;
+      let minX = gx;
+      let maxX = gx;
+      let minY = gy;
+      let maxY = gy;
+      let count = 0;
+      while (head < tail) {
+        const idx = queue[head++];
+        const cx = idx % nx;
+        const cy = (idx - cx) / nx;
+        count++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        if (cx > 0) {
+          const n = idx - 1;
+          if (!covered[n] && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+        }
+        if (cx + 1 < nx) {
+          const n = idx + 1;
+          if (!covered[n] && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+        }
+        if (cy > 0) {
+          const n = idx - nx;
+          if (!covered[n] && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+        }
+        if (cy + 1 < ny) {
+          const n = idx + nx;
+          if (!covered[n] && !visited[n]) { visited[n] = 1; queue[tail++] = n; }
+        }
+      }
+      gapCells += count;
+      const bx = round2(minX * size);
+      const by = round2(minY * size);
+      const bx2 = round2(Math.min(width, (maxX + 1) * size));
+      const by2 = round2(Math.min(depth, (maxY + 1) * size));
+      if (bx2 > bx && by2 > by) {
+        gapBoxes.push({
+          x: bx,
+          y: by,
+          width: round2(bx2 - bx),
+          depth: round2(by2 - by),
+          area: round2(count * size * size),
+        });
+      }
+    }
+  }
+  const cellArea = size * size;
+  const gapArea = round2(Math.min(totalArea, gapCells * cellArea));
+  const coverage = round4(Math.max(0, Math.min(1, 1 - gapArea / totalArea)));
+  return { gapArea: gapArea, coverage: coverage, totalArea: totalArea, gapBoxes: gapBoxes };
+}
+
+/**
+ * fillFloorplanGaps(spec, options)
+ * 1) 合并未命名的极小零碎分区到相邻主房间；
+ * 2) 把外框内所有未覆盖空隙分配给相邻房间（允许重叠，不留空白）。
+ * 纯函数，不修改输入 spec。
+ */
+function fillFloorplanGaps(spec, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const mergeSmall = opts.mergeSmall !== false;
+  const minSmallArea = toNumber(opts.minSmallArea) !== null && toNumber(opts.minSmallArea) > 0
+    ? toNumber(opts.minSmallArea)
+    : 0.6;
+  const cell = toNumber(opts.cell) !== null && toNumber(opts.cell) > 0.01
+    ? toNumber(opts.cell)
+    : 0.05;
+  const maxRounds = opts.maxRounds > 0 ? Math.min(opts.maxRounds, 8) : 3;
+
+  const out = clone(spec);
+  const bounds = out && out.bounds ? out.bounds : null;
+  const bw = bounds ? toNumber(bounds.width) : null;
+  const bd = bounds ? toNumber(bounds.depth) : null;
+  if (!bounds || bw === null || bd === null || !(bw > 0) || !(bd > 0) ||
+      !Array.isArray(out.rooms) || out.rooms.length === 0) {
+    const emptyCov = computeCoverage(out, cell);
+    return {
+      spec: out,
+      filledCount: 0,
+      mergedCount: 0,
+      addedRooms: 0,
+      gapArea: emptyCov.gapArea,
+      coverage: emptyCov.coverage,
+    };
+  }
+
+  const rooms = [];
+  for (let i = 0; i < out.rooms.length; i++) {
+    const r = out.rooms[i];
+    const rect = validRect(r);
+    if (!rect) continue;
+    rooms.push(Object.assign({}, r, rect));
+  }
+  if (rooms.length === 0) {
+    return {
+      spec: out,
+      filledCount: 0,
+      mergedCount: 0,
+      addedRooms: 0,
+      gapArea: round2(bw * bd),
+      coverage: 0,
+    };
+  }
+
+  let mergedCount = 0;
+  if (mergeSmall) {
+    for (let pass = 0; pass < 6; pass++) {
+      let changed = false;
+      for (let i = 0; i < rooms.length; i++) {
+        const r = rooms[i];
+        const name = typeof r.name === 'string' ? r.name.trim() : '';
+        const area = r.width * r.depth;
+        if (name !== '' || area >= minSmallArea || Math.min(r.width, r.depth) >= 0.5) {
+          continue;
+        }
+        let best = -1;
+        let bestScore = -1;
+        for (let j = 0; j < rooms.length; j++) {
+          if (j === i) continue;
+          const score = sharedEdgeLength(r, rooms[j]) * 10 + 1 / (1 + edgeDistance(r, rooms[j]));
+          if (score > bestScore) { bestScore = score; best = j; }
+        }
+        if (best < 0) continue;
+        const union = rectUnion(r, rooms[best]);
+        if (union.x < -0.5 || union.y < -0.5 ||
+            union.x + union.width > bw + 0.5 || union.y + union.depth > bd + 0.5) {
+          continue;
+        }
+        rooms[best] = Object.assign({}, rooms[best], union);
+        rooms.splice(i, 1);
+        mergedCount++;
+        changed = true;
+        break;
+      }
+      if (!changed) break;
+    }
+  }
+
+  let filledCount = 0;
+  let addedRooms = 0;
+  for (let round = 0; round < maxRounds; round++) {
+    const cov = computeCoverage({ bounds: bounds, rooms: rooms }, cell);
+    if (cov.coverage >= 0.995 || cov.gapBoxes.length === 0) break;
+    const boxes = cov.gapBoxes.slice().sort(function (a, b) { return b.area - a.area; });
+    for (let b = 0; b < boxes.length; b++) {
+      const gap = boxes[b];
+      const isThin = Math.min(gap.width, gap.depth) <= 0.4 || gap.area <= 0.6;
+      if (isThin) {
+        // 细窄缝隙直接并入相邻房间，不会让房间明显变形
+        let best = -1;
+        let bestScore = -1;
+        for (let j = 0; j < rooms.length; j++) {
+          const score = sharedEdgeLength(gap, rooms[j]) * 10 + 1 / (1 + edgeDistance(gap, rooms[j]));
+          if (score > bestScore) { bestScore = score; best = j; }
+        }
+        if (best >= 0) {
+          rooms[best] = Object.assign({}, rooms[best], rectUnion(rooms[best], gap));
+          filledCount++;
+          continue;
+        }
+      }
+      // 较大的未覆盖区域生成单个「未命名」矩形，避免把已有房间撑到畸变；
+      // 用户可为其命名、删除或拖动手柄并入相邻房间。
+      const used = {};
+      for (let u = 0; u < rooms.length; u++) {
+        if (rooms[u].id) used[rooms[u].id] = true;
+      }
+      let seq = addedRooms + 1;
+      while (used['gap-' + seq]) seq++;
+      rooms.push({
+        id: 'gap-' + seq,
+        name: '',
+        x: gap.x,
+        y: gap.y,
+        width: gap.width,
+        depth: gap.depth,
+        color: DEFAULT_ROOM_COLORS[rooms.length % DEFAULT_ROOM_COLORS.length],
+      });
+      addedRooms++;
+    }
+  }
+
+  const finalCov = computeCoverage({ bounds: bounds, rooms: rooms }, cell);
+  out.rooms = rooms;
+  try {
+    out.walls = buildWallSegments({
+      bounds: bounds,
+      rooms: rooms,
+      openings: out.openings,
+    });
+  } catch (e) {
+    // 墙段重算失败时保留原墙段，不影响分区数据
+  }
+  return {
+    spec: out,
+    filledCount: filledCount,
+    mergedCount: mergedCount,
+    addedRooms: addedRooms,
+    gapArea: finalCov.gapArea,
+    coverage: finalCov.coverage,
+  };
+}
+
 module.exports = {
   normalizeRawFloorplan,
   validateGeometry,
   crossCheckResults,
   parseChainEntry,
   normalizeDimensionChain,
+  computeCoverage,
+  fillFloorplanGaps,
 };
