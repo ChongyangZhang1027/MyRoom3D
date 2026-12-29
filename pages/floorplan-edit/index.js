@@ -16,7 +16,7 @@ const {
   applyRoomResizeFree,
   rebuildDerivedWalls,
 } = require('../../utils/floorplan-ambiguity');
-const { recognizeFloorplanStaged } = require('../../utils/floorplan-recognizer');
+const { recognizeFloorplanAsync } = require('../../utils/floorplan-recognizer');
 const { APP_CONFIG, getRecognizeEndpoint } = require('../../utils/app-config');
 const planStore = require('../../utils/plan-store');
 
@@ -358,9 +358,8 @@ Page({
       if (/识别已取消/.test(text)) return '已取消识别';
       if (/504|网关超时|超时|timeout/i.test(text)) {
         return (
-          '识别接口超时' + stage +
-          '：单次请求上限 60 秒，服务繁忙时可能触发；已自动尝试轻量图重试。' +
-          '请稍后再试，或点「载入示例户型 / 手动录入」继续。'
+          '识别超时' + stage +
+          '：已自动停止，未继续空等。可稍后重试，或点「载入示例户型 / 手动录入」继续。'
         );
       }
       if (/网络/.test(text)) {
@@ -398,16 +397,15 @@ Page({
     }, 1000);
     this.setData({
       recognizing: true,
-      recognizeStatus: '步骤 1/2：正在识别外墙轮廓…',
+      recognizeStatus: '已提交识别任务，正在识别外墙轮廓与房间…',
       recognizeElapsed: 0,
       recognizeError: '',
     });
-    recognizeFloorplanStaged({
+    recognizeFloorplanAsync({
       imagePath: this.data.imagePath,
-      lightImagePath: this.lightImagePath || this.data.imagePath,
       endpoint: getRecognizeEndpoint(),
       model: APP_CONFIG.recognizeModel,
-      timeoutMs: 55000,
+      totalTimeoutMs: 240000,
       abortSignal: abortSignal,
       onRequestTask: function (task) {
         self.recognizeRequestTask = task;

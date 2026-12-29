@@ -270,3 +270,77 @@ test('recognizeFloorplanStaged：两轮轮廓均超时后降级为单次精简�
   assert.equal(result.outline.length, 6);
   assert.equal(result.raw.rooms.length, 2);
 });
+
+test('recognizeFloorplanAsync：提交任务后轮询结果，保留 sharecode 查询参数', async () => {
+  const calls = [];
+  const progress = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (opts.method === 'POST') {
+      return makeResponse({ task_id: 'task-abc', status: 'pending' });
+    }
+    if (calls.length === 2) {
+      return makeResponse({ task_id: 'task-abc', status: 'pending', elapsed_s: 3 });
+    }
+    return makeResponse({
+      task_id: 'task-abc',
+      status: 'done',
+      result: {
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              confidence: 0.8,
+              outline: L_OUTLINE,
+              bounds: { width: 9.8, depth: 13.4, height: 2.9 },
+              rooms: [
+                { id: 'main', name: '起居室', x: 0, y: 0, width: 9.8, depth: 7.8 },
+                { id: 'top', name: '卧室', x: 0, y: 7.8, width: 8.9, depth: 5.6 },
+              ],
+            }),
+          },
+        }],
+      },
+    });
+  };
+  const result = await recognizer.recognizeFloorplanAsync({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    endpoint: 'https://example.test/v1/chat/completions?sharecode=DWX3',
+    requestFn,
+    onProgress: (p) => progress.push(p.message),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, 'async');
+  assert.equal(result.outline, undefined);
+  assert.equal(result.raw.outline.length, 6);
+  assert.equal(result.raw.rooms.length, 2);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].url, 'https://example.test/v1/tasks?sharecode=DWX3');
+  assert.equal(calls[1].url, 'https://example.test/v1/tasks/task-abc?sharecode=DWX3');
+  assert.equal(calls[1].method, 'GET');
+  assert.match(progress[0], /已提交识别任务/);
+});
+
+test('recognizeFloorplanAsync：取消时发送 DELETE 不再继续轮询', async () => {
+  const abortSignal = { aborted: false };
+  const calls = [];
+  const requestFn = (opts) => {
+    calls.push(opts);
+    if (opts.method === 'POST') {
+      return makeResponse({ task_id: 'task-xyz', status: 'pending' });
+    }
+    if (opts.method === 'DELETE') {
+      return makeResponse({ task_id: 'task-xyz', status: 'cancelled' });
+    }
+    abortSignal.aborted = true;
+    return makeResponse({ task_id: 'task-xyz', status: 'pending' });
+  };
+  const result = await recognizer.recognizeFloorplanAsync({
+    imagePath: 'data:image/jpeg;base64,AAAA',
+    endpoint: 'https://example.test/v1/chat/completions?sharecode=DWX3',
+    abortSignal,
+    requestFn,
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /识别已取消/);
+  assert.equal(calls.filter((c) => c.method === 'DELETE').length, 1);
+});

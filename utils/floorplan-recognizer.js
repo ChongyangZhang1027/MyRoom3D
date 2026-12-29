@@ -259,10 +259,10 @@ function requestJson(body, opts) {
     if (opts.apiKey) header.Authorization = 'Bearer ' + opts.apiKey;
     const requestOptions = {
       url: opts.endpoint,
-      method: 'POST',
+      method: opts.method || 'POST',
       timeout: timeoutMs,
       header: header,
-      data: JSON.stringify(body),
+      data: opts.body !== undefined ? opts.body : JSON.stringify(body),
       success: function (res) {
         finish(null, res);
       },
@@ -1073,8 +1073,190 @@ function recognizeFloorplanStaged(options) {
     });
 }
 
+/* ==================== 异步任务模式（绕开网关 60s 限制） ==================== */
+const ASYNC_POLL_INTERVAL_MS = 3000;
+const ASYNC_SHORT_TIMEOUT_MS = 15000;
+const ASYNC_DEFAULT_TOTAL_MS = 240000;
+const ASYNC_SYSTEM_PROMPT =
+  '你是平面图识别助手。只输出一个 JSON 对象，不输出解释文字或 Markdown。' +
+  '坐标原点在平面图左下角，x 向右、y 向上，单位米，数值保留 2 位小数。' +
+  '第一步（先定外墙轮廓）：沿图纸最外侧粗黑实线外墙走一圈，输出闭合正交多边形 outline（逆时针顶点，4~12 个，首尾不重复）。' +
+  '图纸标注的总宽/总深是最大外接框 bounds；外墙以外的缺角、凹口、退台必须让多边形真实拐进去，' +
+  '逐级台阶的每一级转角都要单独列点，绝不能补成矩形或合并台阶；门洞、窗洞、室内隔墙、家具、尺寸线都不是外轮廓顶点。' +
+  '第二步（只在轮廓内分割房间）：输出 rooms 矩形，每个房间必须完全落在 outline 内，绝不覆盖室外缺角；' +
+  '轮廓内室内连续铺满，不留空隙，允许相邻房间略微重叠；小门廊、玄关、过道默认并入相邻主房间，总数约 6~10 个；' +
+  '认不出用途的室内空间（电梯井、设备间、管井）也必须输出矩形覆盖，name 填 ""，不要编造名称。' +
+  'name 只使用简短平实中文房间名（客厅、餐厅、厨房、卧室、主卧、次卧、卫生间、书房、阳台、玄关、电梯井、楼梯、储藏间），' +
+  '严禁营销化形容词（如"仪式餐厅""宽奢客厅""静谧次卧"）。' +
+  'JSON 契约：{"confidence":0~1,"outline":[{"x":0,"y":0}],' +
+  '"bounds":{"width":0,"depth":0,"height":2.9},' +
+  '"rooms":[{"id":"","name":"","x":0,"y":0,"width":0,"depth":0}],' +
+  '"dimensionChain":{"x":[],"y":[]}}。';
+
+function asyncUrl(endpoint, suffix) {
+  const raw = String(endpoint || '').trim();
+  const qIdx = raw.indexOf('?');
+  const query = qIdx >= 0 ? raw.slice(qIdx) : '';
+  let origin = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).replace(/\/+$/, '');
+  const marker = '/v1/chat/completions';
+  if (origin.slice(-marker.length) === marker) {
+    origin = origin.slice(0, -marker.length);
+  }
+  return origin + suffix + query;
+}
+
+function asyncRequest(opts, url, method, bodyText, timeoutMs) {
+  return requestJson(bodyText || null, {
+    endpoint: url,
+    method: method,
+    body: bodyText === undefined ? '' : bodyText,
+    timeoutMs: timeoutMs || ASYNC_SHORT_TIMEOUT_MS,
+    requestFn: opts.requestFn,
+    abortSignal: method === 'DELETE' ? null : opts.abortSignal,
+    onRequestTask: opts.onRequestTask,
+  });
+}
+
+function parseAsyncResponse(response) {
+  const data = normalizeResponse(response);
+  if (
+    data &&
+    typeof data === 'object' &&
+    ('task_id' in data || 'status' in data || 'result' in data)
+  ) {
+    return data;
+  }
+  if (isDirectStageObject(data)) return data;
+  const content = extractContent(data);
+  return parseJsonContent(content);
+}
+
+/** 异步识别：提交任务后立即返回，每 3 秒轮询一次，彻底绕开网关 60 秒硬限 */
+function recognizeFloorplanAsync(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const endpoint = typeof opts.endpoint === 'string' ? opts.endpoint.trim() : '';
+  const apiKey = typeof opts.apiKey === 'string' ? opts.apiKey : '';
+  const imagePath = opts.imagePath;
+  if (!endpoint) {
+    return Promise.resolve(failure('识别服务暂不可用，请稍后重试或使用示例户型 / 手动录入'));
+  }
+  if (!imagePath) return Promise.resolve(failure('缺少平面图图片'));
+
+  const totalTimeoutMs =
+    isFiniteNumber(opts.totalTimeoutMs) && opts.totalTimeoutMs > 0
+      ? opts.totalTimeoutMs
+      : ASYNC_DEFAULT_TOTAL_MS;
+  const startedAt = Date.now();
+  const taskUrl = asyncUrl(endpoint, '/v1/tasks');
+  let taskId = '';
+
+  function cancelTask() {
+    if (!taskId) return;
+    const cancelUrl =
+      asyncUrl(endpoint, '/v1/tasks/' + encodeURIComponent(taskId));
+    asyncRequest(opts, cancelUrl, 'DELETE', '', 5000).catch(function () {});
+  }
+
+  function progress(message) {
+    notifyProgress(opts, 'async', 1, message);
+  }
+
+  return readImageAsDataUrl(imagePath)
+    .then(function (dataUrl) {
+      const imageUrl =
+        dataUrl ||
+        (typeof opts.imageUrl === 'string' && opts.imageUrl
+          ? opts.imageUrl
+          : String(imagePath));
+      const body = {
+        model: opts.model || DEFAULT_MODEL,
+        temperature: isFiniteNumber(opts.temperature) ? opts.temperature : 0.1,
+        messages: [
+          { role: 'system', content: opts.systemPrompt || ASYNC_SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text:
+                  typeof opts.hint === 'string' && opts.hint
+                    ? opts.hint
+                    : '请识别这张平面图：先输出外墙多边形 outline，再在轮廓内输出 rooms。',
+              },
+              { type: 'image_url', image_url: { url: imageUrl } },
+            ],
+          },
+        ],
+      };
+      const header = { 'Content-Type': 'application/json' };
+      if (apiKey) header.Authorization = 'Bearer ' + apiKey;
+      progress('已提交识别任务，正在识别外墙轮廓与房间…');
+      return asyncRequest(
+        opts,
+        taskUrl,
+        'POST',
+        JSON.stringify(body),
+        ASYNC_SHORT_TIMEOUT_MS
+      ).then(function (response) {
+        const parsed = parseAsyncResponse(response);
+        if (!parsed || !parsed.task_id) {
+          throw new Error('识别服务未返回任务编号');
+        }
+        taskId = String(parsed.task_id);
+        return taskId;
+      });
+    })
+    .then(function poll() {
+      if (opts.abortSignal && opts.abortSignal.aborted) {
+        throw new Error('识别已取消');
+      }
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= totalTimeoutMs) {
+        cancelTask();
+        throw new Error('识别超时（已自动停止，耗时超过 ' + Math.round(totalTimeoutMs / 1000) + ' 秒）');
+      }
+      const pollUrl =
+        asyncUrl(endpoint, '/v1/tasks/' + encodeURIComponent(taskId));
+      return asyncRequest(opts, pollUrl, 'GET', '', ASYNC_SHORT_TIMEOUT_MS).then(
+        function (response) {
+          const parsed = parseAsyncResponse(response);
+          const state = parsed && parsed.status;
+          const seconds = Math.floor((Date.now() - startedAt) / 1000);
+          if (state === 'done') {
+            return {
+              ok: true,
+              raw: parseAsyncResponse(parsed.result),
+              content: parsed.result,
+              mode: 'async',
+              elapsedSeconds: seconds,
+            };
+          }
+          if (state === 'failed') {
+            throw new Error(parsed.error || '识别服务处理失败');
+          }
+          if (state === 'cancelled') {
+            throw new Error('识别已取消');
+          }
+          progress('正在识别外墙轮廓与房间…（已用 ' + seconds + ' 秒）');
+          return new Promise(function (resolve) {
+            setTimeout(resolve, ASYNC_POLL_INTERVAL_MS);
+          }).then(poll);
+        }
+      );
+    })
+    .catch(function (err) {
+      if (opts.abortSignal && opts.abortSignal.aborted) {
+        cancelTask();
+      }
+      return failure(
+        sanitizeError(err && err.message ? err.message : '识别失败', apiKey)
+      );
+    });
+}
+
 module.exports = {
   recognizeFloorplan,
+  recognizeFloorplanAsync,
   recognizeFloorplanDual,
   recognizeOutline,
   recognizeRoomsInOutline,

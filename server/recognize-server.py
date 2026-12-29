@@ -24,6 +24,8 @@ import re
 import socket
 import sys
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import error as urlerror
 from urllib import request as urlrequest
@@ -34,6 +36,9 @@ DEFAULT_PORT = 8765
 FORCED_MODEL = 'deepseek-flash'
 UPSTREAM_URL = 'https://api.deepseek.com/chat/completions'
 UPSTREAM_TIMEOUT_SECONDS = 60
+ASYNC_UPSTREAM_TIMEOUT_SECONDS = 240
+TASK_TTL_SECONDS = 600
+MAX_TASKS = 64
 MAX_REQUEST_BYTES = 48 * 1024 * 1024
 CREDENTIALS_PATH = os.path.join(os.path.expanduser('~'), '.dsh', '.credentials.yaml')
 SECRET_PATTERN = re.compile(r'sk-[A-Za-z0-9_-]{8,}')
@@ -97,6 +102,92 @@ def _extract_error_message(raw_body, fallback='识别服务暂不可用，请稍
     return fallback
 
 
+TASKS = {}
+TASKS_LOCK = threading.Lock()
+
+
+def _purge_tasks_locked(now):
+    """清理过期任务，避免内存无界增长。"""
+    expired = [
+        tid for tid, task in TASKS.items()
+        if now - task['created_at'] > TASK_TTL_SECONDS
+    ]
+    for tid in expired:
+        TASKS.pop(tid, None)
+
+
+def _call_upstream(body, api_key, timeout):
+    """调用 DeepSeek 上游，返回 (status_code, parsed_json_or_none, error_message)。"""
+    upstream_data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+    upstream_req = urlrequest.Request(
+        UPSTREAM_URL,
+        data=upstream_data,
+        method='POST',
+        headers={
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Authorization': 'Bearer ' + api_key,
+            'User-Agent': 'MyRoom3D-Recognize-Proxy/1.0',
+        },
+    )
+    try:
+        upstream = urlrequest.urlopen(upstream_req, timeout=timeout)
+    except urlerror.HTTPError as exc:
+        detail = ''
+        try:
+            detail = exc.read(65536).decode('utf-8', errors='replace')
+        except Exception:
+            detail = ''
+        return exc.code or 502, None, sanitize_text(
+            _extract_error_message(detail), api_key
+        )
+    except (socket.timeout, TimeoutError):
+        return 504, None, '识别服务响应超时，请稍后重试'
+    except urlerror.URLError as exc:
+        reason = getattr(exc, 'reason', exc)
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            return 504, None, '识别服务响应超时，请稍后重试'
+        return 502, None, '识别服务暂不可用，请稍后重试'
+    except Exception:
+        return 502, None, '识别服务暂不可用，请稍后重试'
+
+    with upstream:
+        raw = upstream.read()
+        status = getattr(upstream, 'status', None) or 200
+        try:
+            return status, json.loads(raw.decode('utf-8')), None
+        except (ValueError, UnicodeError):
+            return 502, None, '识别服务返回格式异常'
+
+
+def _run_async_task(task_id, body, api_key):
+    with TASKS_LOCK:
+        task = TASKS.get(task_id)
+        if not task:
+            return
+        cancel_event = task['cancel']
+    status, result, error = _call_upstream(
+        body, api_key, ASYNC_UPSTREAM_TIMEOUT_SECONDS
+    )
+    with TASKS_LOCK:
+        current = TASKS.get(task_id)
+        if not current:
+            return
+        if cancel_event.is_set() or current['status'] == 'cancelled':
+            current['status'] = 'cancelled'
+            current['error'] = '已取消识别'
+            current['result'] = None
+        elif error or status < 200 or status >= 300:
+            current['status'] = 'failed'
+            current['error'] = sanitize_text(error or '识别服务暂不可用', api_key)
+            current['result'] = None
+        else:
+            current['status'] = 'done'
+            current['result'] = result
+            current['error'] = None
+        current['finished_at'] = time.time()
+
+
 class RecognizeHandler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     server_version = 'MyRoom3DRecognizeProxy/1.0'
@@ -144,11 +235,51 @@ class RecognizeHandler(BaseHTTPRequestHandler):
         if path == '/health':
             self._send_json(200, health_payload())
             return
+        if path.startswith('/v1/tasks/'):
+            task_id = path.split('/', 3)[-1].strip()
+            with TASKS_LOCK:
+                _purge_tasks_locked(time.time())
+                task = TASKS.get(task_id)
+                if not task:
+                    self._send_error_json(404, '任务不存在或已过期')
+                    return
+                payload = {
+                    'task_id': task_id,
+                    'status': task['status'],
+                    'elapsed_s': round(time.time() - task['created_at'], 1),
+                }
+                if task['status'] == 'done':
+                    payload['result'] = task['result']
+                elif task['status'] == 'failed':
+                    payload['error'] = task['error']
+                elif task['status'] == 'cancelled':
+                    payload['error'] = task['error'] or '已取消识别'
+            self._send_json(200, payload)
+            return
+        self._send_error_json(404, 'Not Found')
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        if path.startswith('/v1/tasks/'):
+            task_id = path.split('/', 3)[-1].strip()
+            with TASKS_LOCK:
+                task = TASKS.get(task_id)
+                if not task:
+                    self._send_error_json(404, '任务不存在或已过期')
+                    return
+                task['cancel'].set()
+                if task['status'] == 'pending':
+                    task['status'] = 'cancelled'
+                    task['error'] = '已取消识别'
+            self._send_json(200, {'task_id': task_id, 'status': 'cancelled'})
+            return
         self._send_error_json(404, 'Not Found')
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path != '/v1/chat/completions':
+        is_sync = path == '/v1/chat/completions'
+        is_async = path == '/v1/tasks'
+        if not (is_sync or is_async):
             self.close_connection = True
             self._send_error_json(404, 'Not Found')
             return
@@ -194,82 +325,35 @@ class RecognizeHandler(BaseHTTPRequestHandler):
             self._send_error_json(503, '识别服务暂不可用，请稍后重试')
             return
 
-        upstream_data = json.dumps(body, ensure_ascii=False).encode('utf-8')
-        upstream_req = urlrequest.Request(
-            UPSTREAM_URL,
-            data=upstream_data,
-            method='POST',
-            headers={
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'Authorization': 'Bearer ' + api_key,
-                'User-Agent': 'MyRoom3D-Recognize-Proxy/1.0',
-            },
+        if is_async:
+            task_id = uuid.uuid4().hex
+            with TASKS_LOCK:
+                _purge_tasks_locked(time.time())
+                if len(TASKS) >= MAX_TASKS:
+                    self._send_error_json(503, '识别任务繁忙，请稍后重试')
+                    return
+                TASKS[task_id] = {
+                    'status': 'pending',
+                    'created_at': time.time(),
+                    'finished_at': None,
+                    'result': None,
+                    'error': None,
+                    'cancel': threading.Event(),
+                }
+            worker = threading.Thread(
+                target=_run_async_task, args=(task_id, body, api_key), daemon=True
+            )
+            worker.start()
+            self._send_json(202, {'task_id': task_id, 'status': 'pending'})
+            return
+
+        status, result, error = _call_upstream(
+            body, api_key, UPSTREAM_TIMEOUT_SECONDS
         )
-
-        try:
-            upstream = urlrequest.urlopen(
-                upstream_req, timeout=UPSTREAM_TIMEOUT_SECONDS
-            )
-        except urlerror.HTTPError as exc:
-            detail = ''
-            try:
-                detail = exc.read(65536).decode('utf-8', errors='replace')
-            except Exception:
-                detail = ''
-            message = sanitize_text(_extract_error_message(detail), api_key)
-            self._send_error_json(exc.code or 502, message, api_key)
+        if error or result is None:
+            self._send_error_json(status, error or '识别服务暂不可用', api_key)
             return
-        except (socket.timeout, TimeoutError):
-            self._send_error_json(504, '识别服务响应超时，请稍后重试')
-            return
-        except urlerror.URLError as exc:
-            reason = getattr(exc, 'reason', exc)
-            if isinstance(reason, (socket.timeout, TimeoutError)):
-                self._send_error_json(504, '识别服务响应超时，请稍后重试')
-            else:
-                self._send_error_json(502, '识别服务暂不可用，请稍后重试')
-            return
-        except Exception:
-            self._send_error_json(502, '识别服务暂不可用，请稍后重试')
-            return
-
-        with upstream:
-            status = getattr(upstream, 'status', None) or 200
-            content_type = (
-                upstream.headers.get('Content-Type')
-                or 'application/json; charset=utf-8'
-            )
-            upstream_length = upstream.headers.get('Content-Length')
-            chunked = not (upstream_length and upstream_length.isdigit())
-            try:
-                self.send_response(status)
-                self.send_header('Content-Type', content_type)
-                self.send_header('Cache-Control', 'no-store')
-                self._send_cors_headers()
-                if chunked:
-                    self.send_header('Transfer-Encoding', 'chunked')
-                else:
-                    self.send_header('Content-Length', upstream_length)
-                self.end_headers()
-                while True:
-                    chunk = upstream.read(8192)
-                    if not chunk:
-                        break
-                    if chunked:
-                        self.wfile.write(('%X\r\n' % len(chunk)).encode('ascii'))
-                        self.wfile.write(chunk)
-                        self.wfile.write(b'\r\n')
-                    else:
-                        self.wfile.write(chunk)
-                    self.wfile.flush()
-                if chunked:
-                    self.wfile.write(b'0\r\n\r\n')
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-            except (socket.timeout, TimeoutError, OSError):
-                self.close_connection = True
+        self._send_json(status, result)
 
 
 def run_self_test():
@@ -293,9 +377,6 @@ def run_self_test():
             health_endpoint_ok = response.status == 200 and payload == expected_health
     except Exception:
         health_endpoint_ok = False
-    finally:
-        server.shutdown()
-        server.server_close()
 
     health_text = json.dumps(expected_health, ensure_ascii=False)
     no_key_in_health = (not api_key) or (api_key not in health_text)
@@ -305,12 +386,55 @@ def run_self_test():
             'Bearer ' + api_key + ' 发生错误', api_key
         )
 
+    async_ok = False
+    fake_id = ''
+    try:
+        fake_id = 'selftest-' + uuid.uuid4().hex[:8]
+        with TASKS_LOCK:
+            TASKS[fake_id] = {
+                'status': 'pending',
+                'created_at': time.time(),
+                'finished_at': None,
+                'result': None,
+                'error': None,
+                'cancel': threading.Event(),
+            }
+        with urlrequest.urlopen(
+            'http://127.0.0.1:%d/v1/tasks/%s' % (port, fake_id), timeout=5
+        ) as response:
+            payload = json.loads(response.read().decode('utf-8'))
+            pending_ok = response.status == 200 and payload['status'] == 'pending'
+        cancel_req = urlrequest.Request(
+            'http://127.0.0.1:%d/v1/tasks/%s' % (port, fake_id), method='DELETE'
+        )
+        with urlrequest.urlopen(cancel_req, timeout=5) as response:
+            cancelled_ok = response.status == 200
+        with urlrequest.urlopen(
+            'http://127.0.0.1:%d/v1/tasks/%s' % (port, fake_id), timeout=5
+        ) as response:
+            payload = json.loads(response.read().decode('utf-8'))
+            status_ok = payload['status'] == 'cancelled'
+        async_ok = pending_ok and cancelled_ok and status_ok
+    except Exception as exc:
+        sys.stderr.write(
+            '[recognize-server] async self-test failed: %s %s\n'
+            % (type(exc).__name__, getattr(exc, 'reason', ''))
+        )
+        async_ok = False
+    finally:
+        server.shutdown()
+        server.server_close()
+        with TASKS_LOCK:
+            TASKS.pop(fake_id, None)
+
     result = {
         'selfTest': bool(
-            health_ok and health_endpoint_ok and no_key_in_health and sanitize_ok
+            health_ok and health_endpoint_ok and no_key_in_health
+            and sanitize_ok and async_ok
         ),
         'health': expected_health,
         'healthEndpointOk': health_endpoint_ok,
+        'asyncTaskOk': async_ok,
         'keyPresent': key_present,
     }
     print(json.dumps(result, ensure_ascii=False))
