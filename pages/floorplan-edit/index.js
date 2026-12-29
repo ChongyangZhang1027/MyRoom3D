@@ -4,6 +4,7 @@ const {
   validateGeometry,
   computeCoverage,
   fillFloorplanGaps,
+  alignRoomsToBounds,
 } = require('../../utils/floorplan-parser');
 const { normalizeSceneSpec } = require('../../utils/scene-spec');
 const {
@@ -232,22 +233,68 @@ Page({
         apply(path);
         return;
       }
-      try {
-        wx.compressImage({
-          src: path,
-          quality: 70,
-          compressedWidth: 1400,
-          compressedHeight: 1400,
-          success: function (res) {
-            apply(res && res.tempFilePath ? res.tempFilePath : path);
-          },
-          fail: function () {
-            apply(path);
-          },
-        });
-      } catch (e) {
-        apply(path);
+      function compressAndApply(src, quality, maxSide, onDone) {
+        try {
+          wx.compressImage({
+            src: src,
+            quality: quality,
+            compressedWidth: maxSide,
+            compressedHeight: maxSide,
+            success: function (res) {
+              onDone(res && res.tempFilePath ? res.tempFilePath : src);
+            },
+            fail: function () {
+              onDone(src);
+            },
+          });
+        } catch (e) {
+          onDone(src);
+        }
       }
+      function getFileSize(filePath, cb) {
+        try {
+          const fsm =
+            typeof wx.getFileSystemManager === 'function'
+              ? wx.getFileSystemManager()
+              : null;
+          if (!fsm || typeof fsm.stat !== 'function') {
+            cb(0);
+            return;
+          }
+          fsm.stat({
+            path: filePath,
+            success: function (res) {
+              const size =
+                res && typeof res.size === 'number'
+                  ? res.size
+                  : res && res.stats && typeof res.stats.size === 'number'
+                    ? res.stats.size
+                    : 0;
+              cb(size);
+            },
+            fail: function () {
+              cb(0);
+            },
+          });
+        } catch (e) {
+          cb(0);
+        }
+      }
+      compressAndApply(path, 60, 1200, function (firstPath) {
+        if (!firstPath || firstPath === path) {
+          apply(path);
+          return;
+        }
+        getFileSize(firstPath, function (size) {
+          if (!(size > 350 * 1024)) {
+            apply(firstPath);
+            return;
+          }
+          compressAndApply(firstPath, 45, 1000, function (secondPath) {
+            apply(secondPath || firstPath);
+          });
+        });
+      });
     }
     if (typeof wx === 'undefined' || !wx) {
       this.showToast('当前环境不支持选择图片');
@@ -290,8 +337,11 @@ Page({
     const self = this;
     function failureMessage(errorText) {
       const text = String(errorText || '');
-      if (/超时/.test(text)) {
-        return SERVICE_UNAVAILABLE_MESSAGE + '（识别耗时较长，请再试一次）';
+      if (/504|网关超时|超时/.test(text)) {
+        return (
+          SERVICE_UNAVAILABLE_MESSAGE +
+          '（图片较大或识别耗时较长，请重试或换一张更清晰的平面图）'
+        );
       }
       if (/网络/.test(text)) {
         return (
@@ -327,7 +377,10 @@ Page({
           return;
         }
         const normalized = normalizeRawFloorplan(res.primary);
-        const filled = fillFloorplanGaps(normalized);
+        const alignedResult = alignRoomsToBounds(normalized, {});
+        const aligned = alignedResult.aligned === true;
+        const alignedSpec = aligned ? alignedResult.spec : normalized;
+        const filled = fillFloorplanGaps(alignedSpec);
         self.spec = filled.spec;
         self.primaryRaw = res.primary;
         self.secondaryRaw = res.secondary || null;
@@ -345,8 +398,11 @@ Page({
         self.refreshDerived();
         self.syncRoomsFromSpec();
         const fixedCount = filled.filledCount + filled.mergedCount + filled.addedRooms;
-        if (fixedCount > 0) {
-          self.showToast('识别完成，已自动铺满外框并合并 ' + fixedCount + ' 处碎块');
+        if (aligned || fixedCount > 0) {
+          self.showToast(
+            '识别完成，已对齐外框并铺满' +
+              (fixedCount > 0 ? '，并合并 ' + fixedCount + ' 处碎块' : '')
+          );
         } else if (!res.secondary && !res.skippedSecondary) {
           self.showToast('第二模型复核失败，已降级为单模型结果');
         } else {

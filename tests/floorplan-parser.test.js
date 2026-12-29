@@ -383,3 +383,91 @@ test('floorplan-parser: normalizeRawFloorplan 支持 fillGaps 选项且已铺满
   assert.equal(filledFull.mergedCount, 0);
   assert.deepStrictEqual(filledFull.spec.rooms, full.rooms);
 });
+
+test('floorplan-parser: alignRoomsToBounds 对齐整体缩小的房间群并提升覆盖率', () => {
+  const raw = {
+    confidence: 0.8,
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [
+      { id: 'a', name: '客厅', x: 0, y: 0, width: 1.8, depth: 2.7, color: '#e6f0fa' },
+      { id: 'b', name: '卧室', x: 1.8, y: 0, width: 1.8, depth: 2.7, color: '#f6e7d7' },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  const snapshot = JSON.stringify(spec);
+  const before = parser.computeCoverage(spec);
+  assert.ok(before.coverage < 0.85, '缩小后的房间群覆盖率应明显不足');
+
+  const result = parser.alignRoomsToBounds(spec, {});
+  assert.equal(result.aligned, true);
+  assertClose(result.scaleX, 4 / 3.6, 1e-3);
+  assertClose(result.scaleY, 3 / 2.7, 1e-3);
+  assert.equal(JSON.stringify(spec), snapshot, 'alignRoomsToBounds 不得修改输入 spec');
+  assert.equal(result.spec.rooms.length, 2);
+  assert.equal(result.spec.rooms[0].name, '客厅');
+  assert.equal(result.spec.rooms[0].color, '#e6f0fa');
+  assert.equal(result.spec.rooms[1].id, 'b');
+  assert.equal(result.spec.bounds.width, 4);
+  assert.equal(result.spec.bounds.depth, 3);
+  assert.ok(result.spec.walls.length > 0);
+
+  const after = parser.computeCoverage(result.spec);
+  assert.ok(after.coverage > before.coverage, '对齐后覆盖率应提升');
+  assert.ok(after.coverage >= 0.99, '对齐后应铺满外框');
+
+  // 已对齐后再次调用应幂等
+  const again = parser.alignRoomsToBounds(result.spec, {});
+  assert.equal(again.aligned, false);
+  assert.deepStrictEqual(again.spec.rooms, result.spec.rooms);
+});
+
+test('floorplan-parser: alignRoomsToBounds 不拉伸比例失真布局且不修改输入', () => {
+  const raw = {
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [
+      { id: 'a', name: '客厅', x: 0, y: 0, width: 1.8, depth: 2.25 },
+      { id: 'b', name: '卧室', x: 1.8, y: 0, width: 1.8, depth: 2.25 },
+    ],
+  };
+  const spec = parser.normalizeRawFloorplan(raw);
+  const snapshot = JSON.stringify(spec);
+  // ratioX = 4/3.6 ≈ 1.111，ratioY = 3/2.25 ≈ 1.333，差值 > 0.15
+  const result = parser.alignRoomsToBounds(spec, {});
+  assert.equal(result.aligned, false);
+  assert.equal(typeof result.reason, 'string');
+  assert.ok(result.reason.length > 0);
+  assert.equal(JSON.stringify(spec), snapshot, '不得修改输入 spec');
+  assert.equal(result.spec, spec);
+  assert.equal(result.scaleX, 1);
+  assert.equal(result.scaleY, 1);
+});
+
+test('floorplan-parser: normalizeRawFloorplan alignBounds+fillGaps 铺满且 golden makeRaw 不变', () => {
+  const shrunkRaw = {
+    bounds: { width: 4, depth: 3, height: 2.8 },
+    rooms: [
+      { id: 'a', name: '客厅', x: 0, y: 0, width: 1.8, depth: 2.7 },
+      { id: 'b', name: '卧室', x: 1.8, y: 0, width: 1.8, depth: 2.7 },
+    ],
+  };
+  // 默认两个选项均为 false
+  const defaultSpec = parser.normalizeRawFloorplan(shrunkRaw);
+  assert.ok(parser.computeCoverage(defaultSpec).coverage < 0.99);
+  const combined = parser.normalizeRawFloorplan(shrunkRaw, {
+    alignBounds: true,
+    fillGaps: true,
+  });
+  assert.ok(parser.computeCoverage(combined).coverage >= 0.99);
+
+  // golden makeRaw() 行为不变
+  const golden = parser.normalizeRawFloorplan(makeRaw());
+  assert.deepStrictEqual(golden.rooms, [
+    { id: 'a', name: '客厅', x: 0, y: 0, width: 2, depth: 3, color: '#e6f0fa' },
+    { id: 'b', name: '卧室', x: 2, y: 0, width: 2, depth: 3, color: '#f6e7d7' },
+  ]);
+  assert.equal(golden.bounds.width, 4);
+  assert.equal(golden.bounds.depth, 3);
+  assert.equal(golden.bounds.height, 2.8);
+  assert.equal(parser.computeCoverage(golden).gapArea, 0);
+  assert.equal(parser.validateGeometry(golden).valid, true);
+});

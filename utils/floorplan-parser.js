@@ -7,6 +7,9 @@
  * - normalizeRawFloorplan(raw): VLM JSON -> 2 位小数 SceneSpec
  * - validateGeometry(spec): 尺寸链闭合 / 面积 / 重叠 / 越界 / 墙段校验
  * - crossCheckResults(primary, secondary): 双模型字段级 diff 与置信度降级
+ * - alignRoomsToBounds(spec): 以图纸外框 bounds 为唯一基准（ground-truth anchor），
+ *   当房间整体相对外框呈系统性等比缩小/偏移时，将房间群整体对齐并铺满外框；
+ *   若房间布局与外框比例明显不符（例如长宽比失真），则保持原样不做强行拉伸。
  */
 const { createSceneSpec, parseConfidence } = require('./scene-spec');
 const { buildWallSegments } = require('./floorplan');
@@ -389,11 +392,15 @@ function normalizeRawFloorplan(raw, options) {
   }
   const geometry = validateGeometry(spec);
   spec.sources.floorplan.status = geometry.valid ? 'validated' : 'needs_review';
+  let output = spec;
+  if (options && options.alignBounds === true) {
+    output = alignRoomsToBounds(output, options).spec;
+  }
   if (options && options.fillGaps === true) {
-    const filled = fillFloorplanGaps(spec, options);
+    const filled = fillFloorplanGaps(output, options);
     return filled.spec;
   }
-  return spec;
+  return output;
 }
 
 function chainEntryFor(chain, axis) {
@@ -1248,6 +1255,115 @@ function fillFloorplanGaps(spec, options) {
   };
 }
 
+/**
+ * alignRoomsToBounds(spec, options)
+ * 外框 bounds 是图纸总尺寸，属于“地面真值锚点”；房间分区由模型识别得到，可能整体
+ * 被等比缩小或带偏移。本函数仅在偏差是“系统性且温和”的时候，才把全部房间映射到
+ * 外框坐标系（x'=(x-minX)*ratioX, y'=(y-minY)*ratioY），避免把本身比例不符的
+ * 真实异形布局强行拉伸。纯函数，不修改输入 spec。
+ */
+function alignRoomsToBounds(spec, options) {
+  const unchanged = function (reason) {
+    return {
+      spec: spec,
+      aligned: false,
+      scaleX: 1,
+      scaleY: 1,
+      shiftX: 0,
+      shiftY: 0,
+      reason: reason,
+    };
+  };
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    return unchanged('无效户型对象，未对齐外框');
+  }
+  const bounds = spec.bounds && typeof spec.bounds === 'object' ? spec.bounds : null;
+  const bw = bounds ? toNumber(bounds.width) : null;
+  const bd = bounds ? toNumber(bounds.depth) : null;
+  if (bw === null || bd === null || !(bw > 0) || !(bd > 0)) {
+    return unchanged('外框尺寸无效，未对齐外框');
+  }
+  const rooms = Array.isArray(spec.rooms) ? spec.rooms : [];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let validCount = 0;
+  for (let i = 0; i < rooms.length; i++) {
+    const rect = validRect(rooms[i]);
+    if (!rect) continue;
+    validCount++;
+    if (rect.x < minX) minX = rect.x;
+    if (rect.y < minY) minY = rect.y;
+    if (rect.x + rect.width > maxX) maxX = rect.x + rect.width;
+    if (rect.y + rect.depth > maxY) maxY = rect.y + rect.depth;
+  }
+  if (validCount === 0) {
+    return unchanged('缺少有效房间，未对齐外框');
+  }
+  const envW = maxX - minX;
+  const envH = maxY - minY;
+  if (!(envW > 0) || !(envH > 0)) {
+    return unchanged('房间包围盒无效，未对齐外框');
+  }
+  const ratioX = bw / envW;
+  const ratioY = bd / envH;
+  if (
+    ratioX < 0.75 ||
+    ratioX > 1.35 ||
+    ratioY < 0.75 ||
+    ratioY > 1.35 ||
+    Math.abs(ratioX - ratioY) > 0.15
+  ) {
+    return unchanged('房间布局与外框比例差异过大，保持原样');
+  }
+  const deviated =
+    Math.abs(ratioX - 1) >= 0.02 ||
+    Math.abs(ratioY - 1) >= 0.02 ||
+    Math.abs(minX) > 0.02 ||
+    Math.abs(minY) > 0.02 ||
+    Math.abs(maxX - bw) > 0.02 ||
+    Math.abs(maxY - bd) > 0.02;
+  if (!deviated) {
+    return unchanged('房间已与外框对齐，无需调整');
+  }
+  const out = clone(spec);
+  out.rooms = rooms.map(function (room) {
+    if (!room || typeof room !== 'object') return room;
+    const x = toNumber(room.x);
+    const y = toNumber(room.y);
+    const width = toNumber(room.width);
+    const depth = toNumber(room.depth);
+    if (x === null || y === null || width === null || depth === null) {
+      return clone(room);
+    }
+    return Object.assign({}, clone(room), {
+      x: round2((x - minX) * ratioX),
+      y: round2((y - minY) * ratioY),
+      width: round2(width * ratioX),
+      depth: round2(depth * ratioY),
+    });
+  });
+  try {
+    out.walls = buildWallSegments({
+      bounds: out.bounds,
+      rooms: out.rooms,
+      openings: out.openings,
+    });
+  } catch (e) {
+    // 墙段重算失败时保留原墙段，不影响房间对齐结果
+  }
+  return {
+    spec: out,
+    aligned: true,
+    scaleX: round4(ratioX),
+    scaleY: round4(ratioY),
+    shiftX: round4(-minX),
+    shiftY: round4(-minY),
+    reason: '房间整体按外框等比对齐并铺满',
+  };
+}
+
 module.exports = {
   normalizeRawFloorplan,
   validateGeometry,
@@ -1256,4 +1372,5 @@ module.exports = {
   normalizeDimensionChain,
   computeCoverage,
   fillFloorplanGaps,
+  alignRoomsToBounds,
 };
