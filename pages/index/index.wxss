@@ -892,3 +892,47 @@
   font-size: 23rpx;
   color: #dc2626;
 }
+
+/* 机位实景相机视图顶部条 */
+.camera-hud {
+  position: absolute;
+  left: 20rpx;
+  right: 20rpx;
+  top: 116rpx;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14rpx 18rpx;
+  border-radius: 14rpx;
+  background: rgba(15, 23, 42, 0.82);
+  color: #ffffff;
+}
+
+.camera-hud-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4rpx;
+  min-width: 0;
+  flex: 1;
+}
+
+.camera-hud-title {
+  font-size: 24rpx;
+  font-weight: 600;
+}
+
+.camera-hud-sub {
+  font-size: 19rpx;
+  color: rgba(226, 232, 240, 0.85);
+}
+
+.camera-hud-close {
+  flex-shrink: 0;
+  margin-left: 16rpx;
+  padding: 10rpx 22rpx;
+  border-radius: 10rpx;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 23rpx;
+}

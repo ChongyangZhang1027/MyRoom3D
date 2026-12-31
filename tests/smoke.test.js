@@ -549,3 +549,67 @@ test('renderer: 轴测与俯视场景渲染不抛错', () => {
   assertClose(world.x, 0);
   assertClose(world.y, 0);
 });
+
+test('renderer: 机位实景视图把照片投影到墙面地面并叠加家具', () => {
+  const { createRenderer } = require('../utils/renderer');
+  const { getDemoFloorplan } = require('../utils/floorplan');
+  const counts = { drawImage: 0, clip: 0, save: 0, restore: 0 };
+  const gradient = { addColorStop: function () {} };
+  const ctx = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', textBaseline: '',
+    setTransform: function () {},
+    clearRect: function () {},
+    createLinearGradient: function () { return gradient; },
+    fillRect: function () {},
+    beginPath: function () {},
+    moveTo: function () {},
+    lineTo: function () {},
+    closePath: function () {},
+    quadraticCurveTo: function () {},
+    arc: function () {},
+    fill: function () {},
+    stroke: function () {},
+    measureText: function (t) { return { width: String(t).length * 7 }; },
+    fillText: function () {},
+    save: function () { counts.save++; },
+    restore: function () { counts.restore++; },
+    clip: function () { counts.clip++; },
+    drawImage: function () { counts.drawImage++; },
+    setLineDash: function () {},
+  };
+  const canvas = { width: 0, height: 0 };
+  const renderer = createRenderer(canvas, ctx, 375, 667);
+  renderer.setViewport(375, 667, 2);
+
+  const fp = getDemoFloorplan();
+  const anchor = {
+    id: 'cam-1', x: 4, y: 4, z: 1.5, yaw: 0, pitch: 0, fovDeg: 65,
+    photoWidth: 800, photoHeight: 624, imagePath: 'fake.jpg', items: [],
+  };
+  const scene = {
+    room: fp.bounds,
+    floorplan: fp,
+    items: [
+      { id: 'sofa-1', name: '沙发', modelId: 'sofa', x: 6.4, y: 4, rotation: 0, source: 'photo' },
+    ],
+    meshes: {},
+    selectedId: 'sofa-1',
+    anchorCamera: { anchor: anchor, image: { width: 800, height: 624 } },
+  };
+  renderer.render(scene);
+
+  // 底图 + 地面 + 多面墙都执行了照片裁剪贴图
+  assert.ok(counts.drawImage >= 3, 'drawImage=' + counts.drawImage);
+  assert.ok(counts.clip >= 2, 'clip=' + counts.clip);
+  assert.ok(counts.save >= 2 && counts.restore >= 2);
+  assert.ok(renderer.state.cameraView);
+  const markers = renderer.state.cameraView.markers;
+  assert.equal(markers.length, 1);
+  assert.equal(renderer.pickCameraItem(markers[0].sx, markers[0].sy), 'sofa-1');
+  assert.equal(renderer.pickCameraItem(2, 2), null);
+
+  // 退出机位视图后恢复轴测渲染
+  const plainScene = Object.assign({}, scene, { anchorCamera: null });
+  renderer.render(plainScene);
+  assert.equal(renderer.state.cameraView, null);
+});

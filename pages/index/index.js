@@ -90,12 +90,14 @@ Page({
     panelTab: 'furniture',
     panelCollapsed: false,
     floorplanName: DEMO.name,
-    appBuildTag: 'v12.2-photo-anchor',
+    appBuildTag: 'v13-photo-camera',
     anchorMode: '',
     anchorDraft: null,
     anchors: [],
     photoViewId: '',
     photoViewAnchor: null,
+    cameraAnchorId: '',
+    cameraTitle: '',
     photoRecognizing: false,
     photoStatus: '',
     photoElapsed: 0,
@@ -146,10 +148,10 @@ Page({
     }
     // 真实小程序运行时默认载入平面图 Demo；Node 冒烟测试桩无小程序运行时 API 时保留单房间初值
     if (this.applyActiveFloorplan()) {
-      this.setData({ appBuildTag: 'v12.2-photo-anchor' });
+      this.setData({ appBuildTag: 'v13-photo-camera' });
     } else if (isMiniProgramRuntime() || (typeof wx !== 'undefined' && wx && typeof wx.createSelectorQuery === 'function')) {
       this.loadDemoFloorplan();
-      this.setData({ appBuildTag: 'v12.2-photo-anchor' });
+      this.setData({ appBuildTag: 'v13-photo-camera' });
     } else {
       this.room = { width: 4.2, depth: 3.6, height: 2.8 };
       this.items = [];
@@ -177,7 +179,7 @@ Page({
         typeof wx.getWindowInfo === 'function')
     ) {
       this.loadDemoFloorplan();
-      this.setData({ appBuildTag: 'v12.2-photo-anchor' });
+      this.setData({ appBuildTag: 'v13-photo-camera' });
     }
   },
 
@@ -239,7 +241,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: loaded.data.name || fp.name || '修正平面图',
-      appBuildTag: 'v12.2-photo-anchor',
+      appBuildTag: 'v13-photo-camera',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -269,7 +271,7 @@ Page({
     this.lastStatusSig = '';
     this.setData({
       floorplanName: demo.name,
-      appBuildTag: 'v12.2-photo-anchor',
+      appBuildTag: 'v13-photo-camera',
       room: this.room,
       roomInput: {
         width: formatSize(this.room.width),
@@ -471,6 +473,24 @@ Page({
     const wallTone = this.photoPaletteEnabled && this.photoPalette
       ? wallColorsFromPalette(this.photoPalette)
       : {};
+    let anchorCamera = null;
+    if (this.data.cameraAnchorId) {
+      let camAnchor = null;
+      if (this.anchorDraft && this.anchorDraft.id === this.data.cameraAnchorId) {
+        camAnchor = this.anchorDraft;
+      } else {
+        for (let i = 0; i < this.anchors.length; i++) {
+          if (this.anchors[i].id === this.data.cameraAnchorId) {
+            camAnchor = this.anchors[i];
+            break;
+          }
+        }
+      }
+      const camImg = this.anchorImages[this.data.cameraAnchorId];
+      if (camAnchor && camImg) {
+        anchorCamera = { anchor: camAnchor, image: camImg };
+      }
+    }
     this.renderer.render({
       room: this.room,
       floorplan: this.floorplan,
@@ -480,8 +500,9 @@ Page({
       itemStatus: placement.itemStatus,
       anchors: this.anchors,
       anchorDraft: this.anchorDraft,
-      activeAnchorId: this.data.photoViewId || '',
+      activeAnchorId: this.data.cameraAnchorId || '',
       anchorImages: this.anchorImages,
+      anchorCamera: anchorCamera,
       wallColor: wallTone.wallColor,
       innerWallColor: wallTone.innerWallColor,
     });
@@ -499,6 +520,20 @@ Page({
 
   onTouchStart: function (e) {
     if (!this.renderer) return;
+    if (this.data.cameraAnchorId) {
+      if (e.touches && e.touches.length === 1) {
+        const tap = this.getTouchPos(e, 0);
+        const hitId = tap && this.renderer.pickCameraItem
+          ? this.renderer.pickCameraItem(tap.x, tap.y)
+          : null;
+        if (hitId) {
+          this.selectedId = hitId;
+          this.setData({ selectedId: hitId });
+          this.redraw();
+        }
+      }
+      return;
+    }
     if (e.touches && e.touches.length >= 2) {
       const p1 = this.getTouchPos(e, 0);
       const p2 = this.getTouchPos(e, 1);
@@ -554,6 +589,7 @@ Page({
 
   onTouchMove: function (e) {
     if (!this.renderer) return;
+    if (this.data.cameraAnchorId) return;
     if (e.touches && e.touches.length >= 2) {
       const p1 = this.getTouchPos(e, 0);
       const p2 = this.getTouchPos(e, 1);
@@ -1083,6 +1119,8 @@ Page({
       anchorDraft: null,
       photoViewId: '',
       photoViewAnchor: null,
+      cameraAnchorId: '',
+      cameraTitle: '',
       photoError: '',
       photoStatus: '',
     });
@@ -1098,6 +1136,8 @@ Page({
     this.setData({
       anchorMode: '',
       anchorDraft: null,
+      cameraAnchorId: '',
+      cameraTitle: '',
       photoRecognizing: false,
       photoStatus: '',
       photoError: '',
@@ -1124,8 +1164,10 @@ Page({
       self.anchorDraft.palette = null;
       self.setData({
         anchorDraft: self.anchorDraftView(),
+        cameraAnchorId: self.anchorDraft.id,
+        cameraTitle: '机位实景预览 · 照片已投影到墙面与地面',
         photoError: '',
-        photoStatus: '照片已就绪，点「识别已有家具」提取沙发、茶几等物品',
+        photoStatus: '照片已投影为实景，点「识别已有家具」提取沙发、茶几等物品',
       });
       self.loadAnchorImage(self.anchorDraft);
     }
@@ -1195,10 +1237,21 @@ Page({
   },
 
   loadAnchorImage: function (anchor) {
-    if (!anchor || !anchor.imagePath || typeof wx === 'undefined' || typeof wx.createImage !== 'function') return;
+    if (!anchor || !anchor.imagePath || typeof wx === 'undefined') return;
     const id = anchor.id;
     const path = anchor.imagePath;
-    const img = wx.createImage();
+    let img = null;
+    try {
+      if (this.canvas && typeof this.canvas.createImage === 'function') {
+        img = this.canvas.createImage();
+      }
+    } catch (e) {
+      img = null;
+    }
+    if (!img) {
+      if (typeof wx.createImage !== 'function') return;
+      img = wx.createImage();
+    }
     img.onload = function () {
       if (!this.anchorImages) return;
       this.anchorImages[id] = img;
@@ -1303,6 +1356,8 @@ Page({
     this.setData({
       anchorMode: '',
       anchorDraft: null,
+      cameraAnchorId: '',
+      cameraTitle: '',
       anchors: this.anchors.map(this.anchorListItemView.bind(this)),
       photoStatus: '',
       photoError: '',
@@ -1321,6 +1376,9 @@ Page({
     if (this.data.photoViewId === id) {
       this.setData({ photoViewId: '', photoViewAnchor: null });
     }
+    if (this.data.cameraAnchorId === id) {
+      this.setData({ cameraAnchorId: '', cameraTitle: '' });
+    }
     this.setData({ anchors: this.anchors.map(this.anchorListItemView.bind(this)) });
     this.redraw();
   },
@@ -1335,15 +1393,18 @@ Page({
       this.showToast('该机位还没有绑定照片');
       return;
     }
+    if (!this.anchorImages[id]) this.loadAnchorImage(found);
     this.setData({
       photoViewId: id,
-      photoViewAnchor: this.anchorPhotoView(found),
+      photoViewAnchor: null,
+      cameraAnchorId: id,
+      cameraTitle: '机位实景 · 朝 ' + Math.round(((found.yaw || 0) * 180 / Math.PI)) + '°',
     });
     this.redraw();
   },
 
   onClosePhotoView: function () {
-    this.setData({ photoViewId: '', photoViewAnchor: null });
+    this.setData({ photoViewId: '', photoViewAnchor: null, cameraAnchorId: '', cameraTitle: '' });
     this.redraw();
   },
 

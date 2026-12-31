@@ -7,6 +7,7 @@ const { getOBBCorners, getAxes } = require('./geometry');
 const { getModel, getItemDimensions, formatSize } = require('./models');
 const { createFallbackMesh } = require('./glb-loader');
 const { buildWallSegments } = require('./floorplan');
+const { createCamera, clipNearCameraPoints, NEAR } = require('./camera-projection');
 
 const LIGHT = (function () {
   const x = -0.45, y = -0.55, z = 0.85;
@@ -60,6 +61,7 @@ function createRenderer(canvas, ctx, width, height) {
     originX: 0,
     originY: 0,
     room: { width: 4.2, depth: 3.6, height: 2.8 },
+    cameraView: null,
   };
 
   function cosA() { return Math.cos(r.yaw); }
@@ -643,9 +645,307 @@ function createRenderer(canvas, ctx, width, height) {
     }
   }
 
+  /* ---------------------------------------------------------------- */
+  /* 机位实景相机视图：照片按机位投影贴到地面与墙面，并叠加家具模型      */
+  /* ---------------------------------------------------------------- */
+
+  function getSceneBounds(scene) {
+    const fp = scene && scene.floorplan;
+    const b = (fp && fp.bounds) || (scene && scene.room) || {};
+    return {
+      width: Number(b.width) > 0 ? Number(b.width) : 4,
+      depth: Number(b.depth) > 0 ? Number(b.depth) : 3,
+      height: Number(b.height) > 0 ? Number(b.height) : 2.8,
+    };
+  }
+
+  function buildCameraSurfaces(scene) {
+    const fp = scene && scene.floorplan;
+    const bounds = getSceneBounds(scene);
+    const H = bounds.height;
+    const surfaces = [];
+    let floor;
+    if (fp && Array.isArray(fp.outline) && fp.outline.length >= 3) {
+      floor = fp.outline.map(function (p) { return [p.x, p.y, 0]; });
+    } else {
+      floor = [
+        [0, 0, 0],
+        [bounds.width, 0, 0],
+        [bounds.width, bounds.depth, 0],
+        [0, bounds.depth, 0],
+      ];
+    }
+    surfaces.push({ kind: 'floor', exterior: true, points: floor });
+
+    let segments;
+    if (fp) {
+      segments = buildWallSegments(fp);
+    } else {
+      segments = [
+        { x1: 0, y1: 0, x2: bounds.width, y2: 0, exterior: true },
+        { x1: bounds.width, y1: 0, x2: bounds.width, y2: bounds.depth, exterior: true },
+        { x1: bounds.width, y1: bounds.depth, x2: 0, y2: bounds.depth, exterior: true },
+        { x1: 0, y1: bounds.depth, x2: 0, y2: 0, exterior: true },
+      ];
+    }
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const h = seg.exterior ? H : H * 0.62;
+      surfaces.push({
+        kind: 'wall',
+        exterior: !!seg.exterior,
+        points: [
+          [seg.x1, seg.y1, 0],
+          [seg.x2, seg.y2, 0],
+          [seg.x2, seg.y2, h],
+          [seg.x1, seg.y1, h],
+        ],
+      });
+    }
+    return surfaces;
+  }
+
+  function drawPhotoCover(ctx, img, cam) {
+    const fit = cam.fit;
+    try {
+      ctx.drawImage(img, fit.offsetX, fit.offsetY, fit.drawW, fit.drawH);
+    } catch (e) {
+      // 图片尚未解码完成时跳过
+    }
+  }
+
+  function pathFromPoints(ctx, pts) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+  }
+
+  function drawCameraSurfaces(scene, cam, img) {
+    const ctx = r.ctx;
+    const surfaces = buildCameraSurfaces(scene);
+    for (let i = 0; i < surfaces.length; i++) {
+      const s = surfaces[i];
+      const pts = cam.projectPolygon(s.points, NEAR);
+      if (!pts || pts.length < 3) continue;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (let k = 0; k < pts.length; k++) {
+        minX = Math.min(minX, pts[k].x);
+        maxX = Math.max(maxX, pts[k].x);
+        minY = Math.min(minY, pts[k].y);
+        maxY = Math.max(maxY, pts[k].y);
+      }
+      if (maxX < 0 || minX > r.width || maxY < 0 || minY > r.height) continue;
+
+      // 用同一张照片裁出该表面区域：照片本身就是该表面在相机视角下的纹理
+      ctx.save();
+      pathFromPoints(ctx, pts);
+      ctx.clip();
+      drawPhotoCover(ctx, img, cam);
+      if (s.kind === 'floor') {
+        ctx.fillStyle = 'rgba(255,255,255,0.03)';
+      } else if (s.exterior) {
+        ctx.fillStyle = 'rgba(0,0,0,0.05)';
+      } else {
+        ctx.fillStyle = 'rgba(255,255,255,0.10)';
+      }
+      ctx.fillRect(0, 0, r.width, r.height);
+      ctx.restore();
+
+      pathFromPoints(ctx, pts);
+      ctx.strokeStyle = s.kind === 'floor'
+        ? 'rgba(255,255,255,0.58)'
+        : (s.exterior ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.28)');
+      ctx.lineWidth = s.exterior ? 1.6 : 1;
+      ctx.stroke();
+    }
+  }
+
+  function drawCameraFurniture(scene, cam) {
+    const ctx = r.ctx;
+    const items = scene.items || [];
+    const meshes = scene.meshes || {};
+    const camPos = cam.anchor;
+    const tris = [];
+    const markers = [];
+    const view = { markers: markers };
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const model = getModel(item.modelId);
+      const dims = getItemDimensions(item);
+      if (!model || !dims) continue;
+      const mesh = meshes[item.modelId] || createFallbackMesh(dims, model.color);
+      const rad = (item.rotation || 0) * Math.PI / 180;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      const bad = scene.itemStatus && scene.itemStatus[item.id] && scene.itemStatus[item.id] !== 'ok';
+      const selected = scene.selectedId === item.id;
+
+      for (let p = 0; p < mesh.primitives.length; p++) {
+        const prim = mesh.primitives[p];
+        const pos = prim.positions;
+        const idx = prim.indices;
+        const triCount = idx ? idx.length / 3 : pos.length / 9;
+        for (let t = 0; t < triCount; t++) {
+          const i0 = idx ? idx[t * 3] : t * 3;
+          const i1 = idx ? idx[t * 3 + 1] : t * 3 + 1;
+          const i2 = idx ? idx[t * 3 + 2] : t * 3 + 2;
+          const wx = [
+            item.x + pos[i0 * 3] * c - pos[i0 * 3 + 1] * s,
+            item.x + pos[i1 * 3] * c - pos[i1 * 3 + 1] * s,
+            item.x + pos[i2 * 3] * c - pos[i2 * 3 + 1] * s,
+          ];
+          const wy = [
+            item.y + pos[i0 * 3] * s + pos[i0 * 3 + 1] * c,
+            item.y + pos[i1 * 3] * s + pos[i1 * 3 + 1] * c,
+            item.y + pos[i2 * 3] * s + pos[i2 * 3 + 1] * c,
+          ];
+          const wz = [pos[i0 * 3 + 2], pos[i1 * 3 + 2], pos[i2 * 3 + 2]];
+
+          const e1x = wx[1] - wx[0], e1y = wy[1] - wy[0], e1z = wz[1] - wz[0];
+          const e2x = wx[2] - wx[0], e2y = wy[2] - wy[0], e2z = wz[2] - wz[0];
+          let nx = e1y * e2z - e1z * e2y;
+          let ny = e1z * e2x - e1x * e2z;
+          let nz = e1x * e2y - e1y * e2x;
+          const nlen = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+          nx /= nlen; ny /= nlen; nz /= nlen;
+          const cx = (wx[0] + wx[1] + wx[2]) / 3;
+          const cyc = (wy[0] + wy[1] + wy[2]) / 3;
+          const cz = (wz[0] + wz[1] + wz[2]) / 3;
+          if (nx * (camPos.x - cx) + ny * (camPos.y - cyc) + nz * (camPos.z - cz) <= 0.001) continue;
+
+          const camPts = [
+            cam.toCamera(wx[0], wy[0], wz[0]),
+            cam.toCamera(wx[1], wy[1], wz[1]),
+            cam.toCamera(wx[2], wy[2], wz[2]),
+          ];
+          const clipped = clipNearCameraPoints(camPts, NEAR);
+          if (clipped.length < 3) continue;
+          const pts = [];
+          let depth = 0;
+          for (let k = 0; k < clipped.length; k++) {
+            const q = cam.projectCameraPoint(clipped[k]);
+            pts.push({ x: q.sx, y: q.sy });
+            depth += clipped[k].z;
+          }
+          depth /= clipped.length;
+
+          const shade = 0.56 + 0.44 * Math.max(0, nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]);
+          let cr = prim.color[0] * shade;
+          let cg = prim.color[1] * shade;
+          let cb = prim.color[2] * shade;
+          if (bad) {
+            cr = cr * 0.55 + 235 * 0.45;
+            cg = cg * 0.55 + 75 * 0.45;
+            cb = cb * 0.55 + 75 * 0.45;
+          }
+          tris.push({
+            pts: pts,
+            depth: depth,
+            fill: 'rgb(' + Math.round(clamp(cr, 0, 255)) + ',' + Math.round(clamp(cg, 0, 255)) + ',' + Math.round(clamp(cb, 0, 255)) + ')',
+            stroke: selected ? 'rgba(37,99,235,0.35)' : 'rgba(30,24,18,0.16)',
+          });
+        }
+      }
+
+      const h = dims.height || 0.5;
+      const center = cam.project(item.x, item.y, h * 0.5);
+      const top = cam.project(item.x, item.y, h + 0.12);
+      if (center.visible) {
+        markers.push({
+          id: item.id,
+          name: item.name,
+          sx: center.sx,
+          sy: center.sy,
+          topX: top.visible ? top.sx : center.sx,
+          topY: top.visible ? top.sy : center.sy,
+          depth: center.depth,
+          selected: selected,
+          photo: item.source === 'photo',
+        });
+      }
+    }
+
+    tris.sort(function (a, b) { return b.depth - a.depth; });
+    for (let i = 0; i < tris.length; i++) {
+      fillPoly(tris[i].pts, tris[i].fill, tris[i].stroke, 0.6);
+    }
+
+    markers.sort(function (a, b) { return b.depth - a.depth; });
+    for (let i = 0; i < markers.length; i++) {
+      const m = markers[i];
+      if (m.sx < -50 || m.sx > r.width + 50 || m.sy < -50 || m.sy > r.height + 50) continue;
+      if (m.selected) {
+        ctx.beginPath();
+        ctx.arc(m.sx, m.sy, 5, 0, Math.PI * 2);
+        ctx.fillStyle = '#2563eb';
+        ctx.fill();
+      }
+      if (m.selected || m.photo) {
+        drawPill(
+          clamp(m.topX, 44, Math.max(44, r.width - 44)),
+          clamp(m.topY, 20, Math.max(20, r.height - 20)),
+          m.name || '',
+          m.selected ? '#2563eb' : 'rgba(5,150,105,0.92)'
+        );
+      }
+    }
+    view.markers = markers;
+    if (r.cameraView) r.cameraView.markers = markers;
+  }
+
+  function drawCameraView(scene) {
+    const ctx = r.ctx;
+    const spec = scene.anchorCamera;
+    if (!spec || !spec.anchor || !spec.image) return false;
+    const cam = createCamera(spec.anchor, spec.anchor.photoWidth, spec.anchor.photoHeight, {
+      width: r.width,
+      height: r.height,
+      fitMode: 'cover',
+    });
+    r.cameraView = { camera: cam, markers: [] };
+
+    ctx.clearRect(0, 0, r.width, r.height);
+    ctx.fillStyle = '#0b1220';
+    ctx.fillRect(0, 0, r.width, r.height);
+
+    // 底图：照片完整覆盖视口，房间表面以外区域压暗
+    drawPhotoCover(ctx, spec.image, cam);
+    ctx.fillStyle = 'rgba(8,13,22,0.66)';
+    ctx.fillRect(0, 0, r.width, r.height);
+
+    // 地面 / 墙面：按机位投影裁剪，把照片实景贴到对应表面
+    drawCameraSurfaces(scene, cam, spec.image);
+    // 家具模型按同一相机投影叠加
+    drawCameraFurniture(scene, cam);
+    return true;
+  }
+
+  function pickCameraItem(sx, sy) {
+    const view = r.cameraView;
+    if (!view || !view.markers || !view.markers.length) return null;
+    let best = null;
+    let bestD = Infinity;
+    const limit = Math.max(36, Math.min(r.width, r.height) * 0.16);
+    for (let i = 0; i < view.markers.length; i++) {
+      const m = view.markers[i];
+      const d = Math.hypot(m.sx - sx, m.sy - sy);
+      if (d < limit && d < bestD) {
+        bestD = d;
+        best = m.id;
+      }
+    }
+    return best;
+  }
+
   function render(scene) {
     if (!r.ctx) return;
     const ctx = r.ctx;
+    if (scene && scene.anchorCamera && scene.anchorCamera.image) {
+      if (drawCameraView(scene)) return;
+    }
+    r.cameraView = null;
     if (scene && scene.floorplan) {
       const fp = scene.floorplan;
       const fpScene = scene.room
@@ -697,6 +997,7 @@ function createRenderer(canvas, ctx, width, height) {
     zoomBy: zoomBy,
     project: project,
     screenToWorld: screenToWorld,
+    pickCameraItem: pickCameraItem,
     render: render,
   };
 }

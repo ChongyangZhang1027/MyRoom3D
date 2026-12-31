@@ -27,7 +27,7 @@
       </view>
     </view>
 
-    <view class="canvas-tools">
+    <view class="canvas-tools" wx:if="{{!cameraAnchorId}}">
       <view class="tool-btn" bindtap="onRotateViewLeft">↶</view>
       <view class="tool-btn" bindtap="onRotateViewRight">↷</view>
       <view class="tool-btn" bindtap="onZoomIn">+</view>
@@ -37,21 +37,14 @@
 
     <view wx:if="{{anchorMode === 'pick'}}" class="anchor-tip">机位标定 · 点击地面放置机位（眼高 1.5m）</view>
     <view wx:elif="{{anchorMode === 'direction'}}" class="anchor-tip">在画布上拖动，画出镜头朝向并松开</view>
-    <view wx:elif="{{!panelCollapsed}}" class="canvas-hint">{{viewMode === 'iso' ? '拖动家具自动避让墙与家具 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具自动避让墙与家具'}}</view>
+    <view wx:elif="{{!panelCollapsed && !cameraAnchorId}}" class="canvas-hint">{{viewMode === 'iso' ? '拖动家具自动避让墙与家具 · 双指缩放 · 空白处拖动平移' : '平面图模式 · 双指旋转/缩放 · 拖动家具自动避让墙与家具'}}</view>
 
-    <view wx:if="{{photoViewAnchor}}" class="photo-view">
-      <view class="photo-view-head">
-        <text class="photo-view-title">机位实景 · 点标注框定位家具</text>
-        <view class="photo-view-close" bindtap="onClosePhotoView">返回 3D</view>
+    <view wx:if="{{cameraAnchorId}}" class="camera-hud">
+      <view class="camera-hud-left">
+        <text class="camera-hud-title">{{cameraTitle || '机位实景'}}</text>
+        <text class="camera-hud-sub">照片实景投影到墙面与地面 · 点家具可选中</text>
       </view>
-      <scroll-view scroll-y class="photo-view-scroll">
-        <view class="photo-view-stage">
-          <image src="{{photoViewAnchor.imagePath}}" mode="widthFix" class="photo-view-img" />
-          <view wx:for="{{photoViewAnchor.items}}" wx:key="id" class="photo-bbox" style="left:{{item.left}}%;top:{{item.top}}%;width:{{item.w}}%;height:{{item.h}}%;" data-id="{{item.id}}" bindtap="onPhotoBoxTap">
-            <text class="photo-bbox-label">{{item.label}} {{item.sizeText}}</text>
-          </view>
-        </view>
-      </scroll-view>
+      <view class="camera-hud-close" bindtap="onClosePhotoView">返回 3D</view>
     </view>
 
     <view wx:if="{{panelCollapsed && selectedItem}}" class="mini-selected-tools">
@@ -150,7 +143,7 @@
     </scroll-view>
 
     <scroll-view wx:elif="{{panelTab === 'photo'}}" scroll-y class="panel-body photo-body">
-      <view class="photo-intro">先点机位、画朝向，再上传该机位拍摄的照片；系统会提取沙发、茶几等已有家具按透视位置落到模型里，并同步实景配色。</view>
+      <view class="photo-intro">先点机位、画朝向，再上传该机位拍摄的照片：照片会按机位透视投影渲染到墙面与地面形成实景，同时提取沙发、茶几等已有家具按位置落到模型里。</view>
       <view class="photo-steps">
         <view class="photo-btn" bindtap="onStartAnchor">① 标机位 / 画朝向</view>
         <view class="photo-btn" bindtap="onChooseAnchorPhoto">② 拍照 / 选相册</view>
@@ -182,7 +175,7 @@
         </view>
         <view class="photo-palette-row">
           <switch checked="{{photoPaletteEnabled}}" bindchange="onTogglePhotoPalette" color="#2563eb" />
-          <text class="photo-palette-label">同步照片主色到房间与墙面</text>
+          <text class="photo-palette-label">同步照片主色到房间与墙面（非实景视图下生效）</text>
           <view wx:if="{{anchorDraft.palette}}" class="photo-swatches">
             <view class="photo-swatch" style="background: {{anchorDraft.palette.floor}}"></view>
             <view class="photo-swatch" style="background: {{anchorDraft.palette.wall}}"></view>
@@ -200,7 +193,7 @@
             <text class="photo-anchor-sub">({{item.x}}, {{item.y}})m · {{item.itemCount}} 件家具 · {{item.hasPhoto ? '已绑照片' : '无照片'}}</text>
           </view>
           <view class="photo-anchor-actions">
-            <text class="photo-anchor-link" data-id="{{item.id}}" bindtap="onOpenPhotoView">实景</text>
+            <text class="photo-anchor-link" data-id="{{item.id}}" bindtap="onOpenPhotoView">看实景</text>
             <text class="photo-anchor-del" data-id="{{item.id}}" bindtap="onDeleteAnchor">删除</text>
           </view>
         </view>
